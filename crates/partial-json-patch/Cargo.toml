@@ -1,0 +1,13 @@
+[package]
+name = "partial-json-patch"
+description = "Zero-dependency streaming partial-JSON parser, RFC 6902 diff emitter, and strict SSE deframer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "=1.0.157"
+

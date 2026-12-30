@@ -1,0 +1,79 @@
+{
+  "fixtures": [
+    {
+      "id": "empty_string",
+      "hex": "2222",
+      "expected_canonical": "\"\""
+    },
+    {
+      "id": "single_ascii_char",
+      "hex": "226122",
+      "expected_canonical": "\"a\""
+    },
+    {
+      "id": "utf8_4byte_emoji",
+      "hex": "22f09f988022",
+      "expected_canonical": "\"😀\""
+    },
+    {
+      "id": "raw_authored_fffd",
+      "hex": "22efbfbd22",
+      "expected_canonical": "\"\ufffd\""
+    },
+    {
+      "id": "escaped_authored_fffd",
+      "hex": "225c754646464422",
+      "expected_canonical": "\"\ufffd\""
+    },
+    {
+      "id": "fffd_object_key",
+      "hex": "7b225c7546464644223a317d",
+      "expected_canonical": "{\"\ufffd\":1}"
+    },
+    {
+      "id": "surrogate_pair_emoji",
+      "hex": "225c75443833445c754445303022",
+      "expected_canonical": "\"😀\""
+    },
+    {
+      "id": "empty_object_key",
+      "hex": "7b22223a307d",
+      "expected_canonical": "{\"\":0}"
+    },
+    {
+      "id": "rfc6901_escaped_key",
+      "hex": "7b227e302f61223a317d",
+      "expected_canonical": "{\"~0/a\":1}"
+    },
+    {
+      "id": "duplicate_key_literal",
+      "hex": "7b2261223a312c2261223a327d",
+      "expected_canonical": "{\"a\":2}"
+    },
+    {
+      "id": "duplicate_key_decoded_escape",
+      "hex": "7b2261223a312c225c7530303631223a327d",
+      "expected_canonical": "{\"a\":2}"
+    },
+    {
+      "id": "neg_zero_sci_bool_array",
+      "hex": "5b2d302c31652d322c747275655d",
+      "expected_canonical": "[-0,0.01,true]"
+    },
+    {
+      "id": "root_null",
+      "hex": "6e756c6c",
+      "expected_canonical": "null"
+    },
+    {
+      "id": "root_integer",
+      "hex": "3432",
+      "expected_canonical": "42"
+    },
+    {
+      "id": "ws_wrapped_empty_object",
+      "hex": "20207b7d2020",
+      "expected_canonical": "{}"
+    }
+  ]
+}

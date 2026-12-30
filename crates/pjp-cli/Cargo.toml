@@ -1,0 +1,14 @@
+[package]
+name = "pjp-cli"
+description = "Command-line streaming partial-JSON patch emitter, bounded replayer, and syntactic closer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pjp"
+path = "src/main.rs"
+
+[dependencies]
+partial-json-patch = { path = "../partial-json-patch" }

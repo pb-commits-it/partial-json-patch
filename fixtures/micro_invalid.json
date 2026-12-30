@@ -1,0 +1,27 @@
+{
+  "fixtures": [
+    { "id": "empty_stream", "hex": "", "code": "UnexpectedEof", "byte_offset": 0, "line": 1, "column": 1 },
+    { "id": "ws_only", "hex": "202020", "code": "UnexpectedEof", "byte_offset": 3, "line": 1, "column": 4 },
+    { "id": "unescaped_nul", "hex": "220022", "code": "UnescapedControlChar", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "cesu8_surrogate", "hex": "22eda08022", "code": "InvalidUtf8", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "truncated_4byte_utf8_in_quotes", "hex": "22f09f9822", "code": "InvalidUtf8", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "overlong_utf8", "hex": "22c0af22", "code": "InvalidUtf8", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "invalid_escape_x", "hex": "225c7822", "code": "InvalidEscape", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "invalid_unicode_hex", "hex": "225c753132475a22", "code": "InvalidUnicodeEscape", "byte_offset": 5, "line": 1, "column": 6 },
+    { "id": "high_surrogate_then_bad_hex", "hex": "225c75443833445c7531324722", "code": "InvalidUnicodeEscape", "byte_offset": 11, "line": 1, "column": 12 },
+    { "id": "high_surrogate_then_bad_escape", "hex": "225c75443833445c7822", "code": "InvalidEscape", "byte_offset": 7, "line": 1, "column": 8 },
+    { "id": "high_surrogate_then_newline_escape", "hex": "225c75443833445c6e22", "code": "LoneSurrogate", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "lone_high_surrogate_at_quote", "hex": "225c754438334422", "code": "LoneSurrogate", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "lone_low_surrogate", "hex": "225c754443303022", "code": "LoneSurrogate", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "high_surrogate_then_bmp_escape", "hex": "225c75443833445c753030343122", "code": "LoneSurrogate", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "leading_zero_number", "hex": "3031", "code": "InvalidNumber", "byte_offset": 1, "line": 1, "column": 2 },
+    { "id": "trailing_dot_eof", "hex": "3132332e", "code": "UnexpectedEof", "byte_offset": 4, "line": 1, "column": 5 },
+    { "id": "incomplete_exp_eof", "hex": "31652b", "code": "UnexpectedEof", "byte_offset": 3, "line": 1, "column": 4 },
+    { "id": "array_trailing_comma", "hex": "5b312c5d", "code": "TrailingComma", "byte_offset": 3, "line": 1, "column": 4 },
+    { "id": "object_trailing_comma", "hex": "7b2261223a312c7d", "code": "TrailingComma", "byte_offset": 7, "line": 1, "column": 8 },
+    { "id": "trailing_object_after_root", "hex": "7b7d7b7d", "code": "TrailingBytes", "byte_offset": 2, "line": 1, "column": 3 },
+    { "id": "invalid_true_literal", "hex": "74727558", "code": "InvalidLiteral", "byte_offset": 3, "line": 1, "column": 4 },
+    { "id": "disallowed_utf8_bom", "hex": "efbbbf7b7d", "code": "UnexpectedByte", "byte_offset": 0, "line": 1, "column": 1 },
+    { "id": "nbsp_outside_string", "hex": "c2a07b7d", "code": "UnexpectedByte", "byte_offset": 0, "line": 1, "column": 1 }
+  ]
+}

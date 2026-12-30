@@ -1,0 +1,31 @@
+{
+  "name": "partial-json-patch",
+  "version": "0.1.0",
+  "description": "Zero-dependency streaming partial-JSON parser, RFC 6902 diff emitter, and strict SSE deframer",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "tsc && node --test dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js",
+    "test:coverage": "tsc && node --test --experimental-test-coverage dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js",
+    "bench:smoke": "tsc && node dist/src/bench.js --suite smoke",
+    "bench:full": "tsc && node dist/src/bench.js --suite full"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  }
+}
