@@ -1,0 +1,444 @@
+{
+  "schema_version": 1,
+  "seeded_diff": {
+    "seed_hex": "0x000000504a500201",
+    "pair_count": 500,
+    "sha256": "ae987dc4147baac558fc6368cb7f3a663a83ce1596a10c69d54ab338fd708514"
+  },
+  "rfc7396_appendix_a": [
+    {
+      "name": "rfc7396_app_a_01_replace_member",
+      "target": "{\"a\":\"b\"}",
+      "patch": "{\"a\":\"c\"}",
+      "expected": "{\"a\":\"c\"}"
+    },
+    {
+      "name": "rfc7396_app_a_02_add_member",
+      "target": "{\"a\":\"b\"}",
+      "patch": "{\"b\":\"c\"}",
+      "expected": "{\"a\":\"b\",\"b\":\"c\"}"
+    },
+    {
+      "name": "rfc7396_app_a_03_delete_sole_member",
+      "target": "{\"a\":\"b\"}",
+      "patch": "{\"a\":null}",
+      "expected": "{}"
+    },
+    {
+      "name": "rfc7396_app_a_04_delete_one_member",
+      "target": "{\"a\":\"b\",\"b\":\"c\"}",
+      "patch": "{\"a\":null}",
+      "expected": "{\"b\":\"c\"}"
+    },
+    {
+      "name": "rfc7396_app_a_05_array_to_string",
+      "target": "{\"a\":[\"b\"]}",
+      "patch": "{\"a\":\"c\"}",
+      "expected": "{\"a\":\"c\"}"
+    },
+    {
+      "name": "rfc7396_app_a_06_string_to_array",
+      "target": "{\"a\":\"c\"}",
+      "patch": "{\"a\":[\"b\"]}",
+      "expected": "{\"a\":[\"b\"]}"
+    },
+    {
+      "name": "rfc7396_app_a_07_nested_replace_and_delete",
+      "target": "{\"a\":{\"b\":\"c\"}}",
+      "patch": "{\"a\":{\"b\":\"d\",\"c\":null}}",
+      "expected": "{\"a\":{\"b\":\"d\"}}"
+    },
+    {
+      "name": "rfc7396_app_a_08_array_wholesale_replace",
+      "target": "{\"a\":[{\"b\":\"c\"}]}",
+      "patch": "{\"a\":[1]}",
+      "expected": "{\"a\":[1]}"
+    },
+    {
+      "name": "rfc7396_app_a_09_root_array_replace",
+      "target": "[\"a\",\"b\"]",
+      "patch": "[\"c\",\"d\"]",
+      "expected": "[\"c\",\"d\"]"
+    },
+    {
+      "name": "rfc7396_app_a_10_root_object_to_array",
+      "target": "{\"a\":\"b\"}",
+      "patch": "[\"c\"]",
+      "expected": "[\"c\"]"
+    },
+    {
+      "name": "rfc7396_app_a_11_root_object_to_null",
+      "target": "{\"a\":\"foo\"}",
+      "patch": "null",
+      "expected": "null"
+    },
+    {
+      "name": "rfc7396_app_a_12_root_object_to_string",
+      "target": "{\"a\":\"foo\"}",
+      "patch": "\"bar\"",
+      "expected": "\"bar\""
+    },
+    {
+      "name": "rfc7396_app_a_13_preserve_untouched_null",
+      "target": "{\"e\":null}",
+      "patch": "{\"a\":1}",
+      "expected": "{\"a\":1,\"e\":null}"
+    },
+    {
+      "name": "rfc7396_app_a_14_root_array_to_object_strip_null",
+      "target": "[1,2]",
+      "patch": "{\"a\":\"b\",\"c\":null}",
+      "expected": "{\"a\":\"b\"}"
+    },
+    {
+      "name": "rfc7396_app_a_15_new_nested_object_strip_null",
+      "target": "{}",
+      "patch": "{\"a\":{\"bb\":{\"ccc\":null}}}",
+      "expected": "{\"a\":{\"bb\":{}}}"
+    }
+  ],
+  "merge_patch_null_policy": [
+    {
+      "name": "nested_null_in_new_object_reject",
+      "from": "{}",
+      "to": "{\"a\":{\"b\":null}}",
+      "policy": "reject-explicit-null",
+      "expected_error": "MergePatchNullValueAmbiguity",
+      "expected_error_path": "/a/b"
+    },
+    {
+      "name": "nested_null_in_new_object_drop",
+      "from": "{}",
+      "to": "{\"a\":{\"b\":null}}",
+      "policy": "drop-explicit-null",
+      "expected_patch": "{\"a\":{}}",
+      "expected_applied": "{\"a\":{}}"
+    },
+    {
+      "name": "scalar_to_nested_null_object_reject",
+      "from": "1",
+      "to": "{\"a\":{\"b\":null}}",
+      "policy": "reject-explicit-null",
+      "expected_error": "MergePatchNullValueAmbiguity",
+      "expected_error_path": "/a/b"
+    },
+    {
+      "name": "changed_member_to_null_reject",
+      "from": "{\"a\":1}",
+      "to": "{\"a\":null}",
+      "policy": "reject-explicit-null",
+      "expected_error": "MergePatchNullValueAmbiguity",
+      "expected_error_path": "/a"
+    },
+    {
+      "name": "unchanged_null_preserved_no_ambiguity",
+      "from": "{\"e\":null}",
+      "to": "{\"a\":1,\"e\":null}",
+      "policy": "reject-explicit-null",
+      "expected_patch": "{\"a\":1}",
+      "expected_applied": "{\"a\":1,\"e\":null}"
+    },
+    {
+      "name": "null_inside_array_element_not_ambiguous",
+      "from": "{}",
+      "to": "[{\"x\":null}]",
+      "policy": "reject-explicit-null",
+      "expected_patch": "[{\"x\":null}]",
+      "expected_applied": "[{\"x\":null}]"
+    },
+    {
+      "name": "root_null_not_ambiguous",
+      "from": "{\"a\":1}",
+      "to": "null",
+      "policy": "reject-explicit-null",
+      "expected_patch": "null",
+      "expected_applied": "null"
+    }
+  ],
+  "rfc6902_appendix_a": [
+    {
+      "name": "rfc6902_app_a_01_add_object_member",
+      "doc": "{\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/baz\",\"value\":\"qux\"}]",
+      "expected": "{\"baz\":\"qux\",\"foo\":\"bar\"}"
+    },
+    {
+      "name": "rfc6902_app_a_02_add_array_element",
+      "doc": "{\"foo\":[\"bar\",\"baz\"]}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/foo/1\",\"value\":\"qux\"}]",
+      "expected": "{\"foo\":[\"bar\",\"qux\",\"baz\"]}"
+    },
+    {
+      "name": "rfc6902_app_a_03_remove_object_member",
+      "doc": "{\"baz\":\"qux\",\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"remove\",\"path\":\"/baz\"}]",
+      "expected": "{\"foo\":\"bar\"}"
+    },
+    {
+      "name": "rfc6902_app_a_04_remove_array_element",
+      "doc": "{\"foo\":[\"bar\",\"qux\",\"baz\"]}",
+      "patch": "[{\"op\":\"remove\",\"path\":\"/foo/1\"}]",
+      "expected": "{\"foo\":[\"bar\",\"baz\"]}"
+    },
+    {
+      "name": "rfc6902_app_a_05_replace_value",
+      "doc": "{\"baz\":\"qux\",\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"replace\",\"path\":\"/baz\",\"value\":\"boo\"}]",
+      "expected": "{\"baz\":\"boo\",\"foo\":\"bar\"}"
+    },
+    {
+      "name": "rfc6902_app_a_06_move_value",
+      "doc": "{\"foo\":{\"bar\":\"baz\",\"waldo\":\"fred\"},\"qux\":{\"corge\":\"grault\"}}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/foo/waldo\",\"path\":\"/qux/thud\"}]",
+      "expected": "{\"foo\":{\"bar\":\"baz\"},\"qux\":{\"corge\":\"grault\",\"thud\":\"fred\"}}"
+    },
+    {
+      "name": "rfc6902_app_a_07_move_array_element",
+      "doc": "{\"foo\":[\"all\",\"grass\",\"cows\",\"eat\"]}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/foo/1\",\"path\":\"/foo/3\"}]",
+      "expected": "{\"foo\":[\"all\",\"cows\",\"eat\",\"grass\"]}"
+    },
+    {
+      "name": "rfc6902_app_a_08_test_success",
+      "doc": "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"qux\"},{\"op\":\"test\",\"path\":\"/foo/1\",\"value\":2}]",
+      "expected": "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}"
+    },
+    {
+      "name": "rfc6902_app_a_09_test_error",
+      "doc": "{\"baz\":\"qux\"}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"bar\"}]",
+      "expected_error": "TestFailed"
+    },
+    {
+      "name": "rfc6902_app_a_10_add_nested_object",
+      "doc": "{\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/child\",\"value\":{\"grandchild\":{}}}]",
+      "expected": "{\"child\":{\"grandchild\":{}},\"foo\":\"bar\"}"
+    },
+    {
+      "name": "rfc6902_app_a_11_ignore_unrecognized_elements",
+      "doc": "{\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/baz\",\"value\":\"qux\",\"xyz\":123}]",
+      "expected": "{\"baz\":\"qux\",\"foo\":\"bar\"}"
+    },
+    {
+      "name": "rfc6902_app_a_12_add_nonexistent_parent",
+      "doc": "{\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/baz/bat\",\"value\":\"qux\"}]",
+      "expected_error": "MissingParentPointer"
+    },
+    {
+      "name": "rfc6902_app_a_13_invalid_duplicate_op_key",
+      "doc": "{\"foo\":\"bar\"}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/baz\",\"value\":\"qux\",\"op\":\"remove\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "rfc6902_app_a_14_tilde_escape_ordering",
+      "doc": "{\"/\":9,\"~1\":10}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/~01\",\"value\":10}]",
+      "expected": "{\"/\":9,\"~1\":10}"
+    },
+    {
+      "name": "rfc6902_app_a_15_string_vs_number_test_fail",
+      "doc": "{\"/\":9,\"~1\":10}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/~01\",\"value\":\"10\"}]",
+      "expected_error": "TestFailed"
+    },
+    {
+      "name": "rfc6902_app_a_16_add_array_dash_append",
+      "doc": "{\"foo\":[\"bar\"]}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/foo/-\",\"value\":[\"abc\",\"def\"]}]",
+      "expected": "{\"foo\":[\"bar\",[\"abc\",\"def\"]]}"
+    }
+  ],
+  "segment_move_vectors": [
+    {
+      "name": "move_sibling_prefix_key_allowed",
+      "doc": "{\"a\":1,\"ab\":2}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/ab\"}]",
+      "expected": "{\"ab\":1}"
+    },
+    {
+      "name": "move_sibling_escaped_slash_key_allowed",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a~1b\"}]",
+      "expected": "{\"a/b\":1}"
+    },
+    {
+      "name": "move_into_proper_descendant_rejected",
+      "doc": "{\"a\":{\"x\":1}}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/b\"}]",
+      "expected_error": "MoveIntoDescendant"
+    },
+    {
+      "name": "move_root_into_descendant_rejected",
+      "doc": "{\"x\":1}",
+      "patch": "[{\"op\":\"move\",\"from\":\"\",\"path\":\"/x\"}]",
+      "expected_error": "MoveIntoDescendant"
+    },
+    {
+      "name": "move_self_object_noop",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a\"}]",
+      "expected": "{\"a\":1}"
+    },
+    {
+      "name": "move_to_root_replaces_document",
+      "doc": "{\"a\":1,\"b\":{\"c\":2}}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/b\",\"path\":\"\"}]",
+      "expected": "{\"c\":2}"
+    },
+    {
+      "name": "move_to_root_rollback_on_failed_test",
+      "doc": "{\"a\":1,\"b\":{\"c\":2}}",
+      "patch": "[{\"op\":\"move\",\"from\":\"/b\",\"path\":\"\"},{\"op\":\"test\",\"path\":\"/c\",\"value\":999}]",
+      "expected_error": "TestFailed",
+      "expected_after_rollback": "{\"a\":1,\"b\":{\"c\":2}}"
+    },
+    {
+      "name": "move_array_post_removal_oob_rolls_back",
+      "doc": "[10,20,30]",
+      "patch": "[{\"op\":\"move\",\"from\":\"/0\",\"path\":\"/3\"}]",
+      "expected_error": "ArrayIndexOutOfBounds",
+      "expected_after_rollback": "[10,20,30]"
+    }
+  ],
+  "patch_member_and_array_vectors": [
+    {
+      "name": "add_explicit_null_value_valid",
+      "doc": "{}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/a\",\"value\":null}]",
+      "expected": "{\"a\":null}"
+    },
+    {
+      "name": "replace_explicit_null_value_valid",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"replace\",\"path\":\"/a\",\"value\":null}]",
+      "expected": "{\"a\":null}"
+    },
+    {
+      "name": "test_explicit_null_value_valid",
+      "doc": "{\"a\":null}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/a\",\"value\":null}]",
+      "expected": "{\"a\":null}"
+    },
+    {
+      "name": "add_missing_value_rejected",
+      "doc": "{}",
+      "patch": "[{\"op\":\"add\",\"path\":\"/a\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "replace_missing_value_rejected",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"replace\",\"path\":\"/a\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "test_missing_value_rejected",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"test\",\"path\":\"/a\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "move_missing_from_rejected",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"move\",\"path\":\"/b\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "copy_non_string_from_rejected",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"copy\",\"from\":123,\"path\":\"/b\"}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "non_string_op_rejected",
+      "doc": "{}",
+      "patch": "[{\"op\":42,\"path\":\"/a\",\"value\":1}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "non_string_path_rejected",
+      "doc": "{}",
+      "patch": "[{\"op\":\"add\",\"path\":true,\"value\":1}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "unknown_op_rejected",
+      "doc": "{}",
+      "patch": "[{\"op\":\"merge\",\"path\":\"/a\",\"value\":1}]",
+      "expected_error": "InvalidPatchJson"
+    },
+    {
+      "name": "remove_root_rejected",
+      "doc": "{\"a\":1}",
+      "patch": "[{\"op\":\"remove\",\"path\":\"\"}]",
+      "expected_error": "CannotRemoveRoot"
+    },
+    {
+      "name": "array_add_at_exact_len_valid",
+      "doc": "[1,2]",
+      "patch": "[{\"op\":\"add\",\"path\":\"/2\",\"value\":3}]",
+      "expected": "[1,2,3]"
+    },
+    {
+      "name": "array_add_past_len_rejected",
+      "doc": "[1,2]",
+      "patch": "[{\"op\":\"add\",\"path\":\"/3\",\"value\":3}]",
+      "expected_error": "ArrayIndexOutOfBounds"
+    }
+  ],
+  "numeric_equality_vectors": [
+    {
+      "name": "one_decimal_variants_equal",
+      "lhs": "1",
+      "rhs": "1.0",
+      "equal": true,
+      "lhs_integer": true,
+      "rhs_integer": true
+    },
+    {
+      "name": "one_vs_scientific_equal",
+      "lhs": "1e0",
+      "rhs": "10e-1",
+      "equal": true,
+      "lhs_integer": true,
+      "rhs_integer": true
+    },
+    {
+      "name": "neg_zero_vs_pos_zero_equal",
+      "lhs": "-0",
+      "rhs": "0",
+      "equal": true,
+      "lhs_integer": true,
+      "rhs_integer": true
+    },
+    {
+      "name": "beyond_safe_int_distinct",
+      "lhs": "9007199254740993",
+      "rhs": "9007199254740992",
+      "equal": false,
+      "lhs_integer": true,
+      "rhs_integer": true
+    },
+    {
+      "name": "overflow_f64_1e400_equal",
+      "lhs": "1e400",
+      "rhs": "10e399",
+      "equal": true,
+      "lhs_integer": true,
+      "rhs_integer": true
+    },
+    {
+      "name": "tiny_1e_minus_400_non_integer",
+      "lhs": "1e-400",
+      "rhs": "10e-401",
+      "equal": true,
+      "lhs_integer": false,
+      "rhs_integer": false
+    }
+  ]
+}

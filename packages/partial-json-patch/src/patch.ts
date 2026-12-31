@@ -398,13 +398,13 @@ export function decodeRfc6901Pointer(pointer: string): string[] {
   return out;
 }
 
-type CheckedArrayIndex =
+export type CheckedArrayIndex =
   | { readonly kind: "at"; readonly index: number }
   | { readonly kind: "append" };
 
 const STRICT_ARRAY_INDEX_RE = /^(?:0|[1-9][0-9]*)$/;
 
-function parseCheckedArrayIndex(seg: string, allowDashAppend: boolean): CheckedArrayIndex {
+export function parseCheckedArrayIndex(seg: string, allowDashAppend: boolean): CheckedArrayIndex {
   if (seg === "-") {
     if (allowDashAppend) {
       return { kind: "append" };
@@ -445,7 +445,7 @@ export const DEFAULT_REPLAY_LIMITS: Readonly<ReplayLimits & { maxArrayShifts: nu
     maxArrayShifts: DEFAULT_MAX_ARRAY_SHIFTS,
   });
 
-interface ResolvedReplayLimits {
+export interface ResolvedReplayLimits {
   maxReplayLineBytes: number;
   maxReplayOps: number;
   maxDepth: number;
@@ -469,7 +469,7 @@ function validateMaxArrayShifts(raw: unknown): number {
   return raw === 0 ? 0 : raw;
 }
 
-function resolveReplayLimits(limits: Partial<ReplayLimits> | undefined): ResolvedReplayLimits {
+export function resolveReplayLimits(limits: Partial<ReplayLimits> | undefined): ResolvedReplayLimits {
   if (limits === undefined) {
     return {
       maxReplayLineBytes: DEFAULT_REPLAY_LIMITS.maxReplayLineBytes,
@@ -526,6 +526,10 @@ export class ShiftMeter {
 
   constructor(limit: number) {
     this.limit = limit;
+  }
+
+  getSpent(): number {
+    return this.spent;
   }
 
   checkCanCharge(delta: number): void {

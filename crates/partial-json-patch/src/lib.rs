@@ -25,6 +25,7 @@ pub mod error;
 pub mod lexer;
 pub mod patch;
 pub mod replay;
+pub mod rfc_patch;
 pub mod sse;
 pub mod stack;
 pub mod utf8;
@@ -42,6 +43,14 @@ pub use patch::{
     ValueKind, ADD_WIRE_OVERHEAD_BYTES, REPLACE_WIRE_OVERHEAD_BYTES,
 };
 pub use replay::{BatchLogReplayer, ReplayOptions};
+pub use rfc_patch::{
+    apply_full_patch, apply_full_patch_with_shift_limit, apply_merge_patch, cmp_canonical_decimal,
+    diff_rfc6902, diff_rfc6902_with_inverse, diff_rfc6902_with_inverse_and_stats,
+    diff_rfc6902_with_stats, generate_merge_patch, is_mathematical_integer, json_rfc6902_equals,
+    parse_full_patch_json, serialize_full_patch_ops, write_full_patch_ops_json, BidirectionalPatch,
+    CanonicalDecimal, DiffOptions, DiffStats, FullPatchEngine, FullPatchError, FullPatchLimits,
+    FullPatchOp, FullPatchStats, MergePatchLimits, MergePatchNullPolicy, SignedBigInt,
+};
 pub use sse::{
     CompletedSseDocument, DiscriminatorRule, ScalarDiscriminator, SseEnvelopeConfig, SseEofPolicy,
     SseJsonPatcher, SsePayloadMode, SsePushOutput,

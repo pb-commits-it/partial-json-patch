@@ -575,7 +575,7 @@ pub fn decode_rfc6901_pointer(pointer: &str) -> Result<Vec<String>, ReplayError>
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckedArrayIndex {
+pub(crate) enum CheckedArrayIndex {
     At(usize),
     Append,
 }
@@ -583,7 +583,7 @@ enum CheckedArrayIndex {
 /// Parses an RFC 6901 / RFC 6902 array index token:
 /// `"0"` or `[1-9][0-9]*` without leading zeroes/signs/overflow, or `"-"` only when
 /// `allow_dash_append` is true (terminal `add`).
-fn parse_checked_array_index(
+pub(crate) fn parse_checked_array_index(
     seg: &str,
     allow_dash_append: bool,
 ) -> Result<CheckedArrayIndex, ReplayError> {
@@ -636,12 +636,15 @@ impl fmt::Display for ReplayConfigError {
 
 impl std::error::Error for ReplayConfigError {}
 
-/// Opaque validated per-session logical forward array-shift budget (`0..=9_007_199_254_740_991`).
+/// Opaque validated per-session logical array-shift budget (`0..=9_007_199_254_740_991`).
 ///
-/// Counts forward suffix-slot displacements (`pre_len - resolved_index`) performed by array `add`
-/// operations across a replay session. Appends (at `len` or `-`), replacements, object writes, and
-/// root updates cost zero shifts. Transactional rollback unwinds in reverse without refunding spent
-/// shifts. This is a finite policy knob for one cost component, not a CPU or wall-time guarantee.
+/// Counts suffix-slot displacements performed across a session: `ReplayEngine` charges forward
+/// shifts (`pre_len - resolved_index`) on array `add` operations, while `FullPatchEngine` charges
+/// both array insertions (`pre_len - resolved_index`) and array removals (`pre_len - 1 - index`)
+/// including displacing `move` operations. Appends (at `len` or `-`), replacements, object writes,
+/// self-moves, and root updates cost zero shifts. Transactional rollback unwinds in reverse without
+/// refunding spent shifts. This is a finite policy knob for one cost component, not a CPU or
+/// wall-time guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArrayShiftLimit(u64);
 
