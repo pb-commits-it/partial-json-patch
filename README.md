@@ -26,9 +26,13 @@ Zero-runtime-dependency Rust workspace (`partial-json-patch` crate + `pjp` CLI, 
 
 ## Cost Model, Memory & Untrusted Stream Guidance
 
-- **Pointer & preflight output bounds:** Escaped ancestor RFC 6901 pointers contribute $B_{\text{ptr}} = \sum_j P_j$ bytes, bounded in every `OutputMode` by `max_pointer_bytes` (`64 KiB` default). Cumulative compact UTF-8 JSON wire bytes are checked preflight before allocating (`max_emitted_bytes = 256 MiB` default; `31` bytes fixed overhead for `add` and `35` bytes for `replace`; NDJSON batches split on item boundaries to fit `max_replay_line_bytes = 32 MiB`).
-- **DOM retention:** For untrusted or large streams consuming incremental patches or events, set **`retain_document_tree: false`** (`retainDocumentTree: false`, default in `pjp stream`). Retaining an in-memory tree allocates per-container structures whose allocator overhead varies across runtimes.
-- **Replay & transactional patch limits:** `ReplayEngine` and `BatchLogReplayer` preserve the strict untrusted `add`/`replace` op whitelist and finite per-session `ArrayShiftLimit` (`8,388,608` default, domain `0..=9,007,199,254,740,991`, no rollback refunds). `FullPatchEngine` additionally bounds cumulative `copy` bytes (`max_tx_cloned_bytes`), copied nodes (`max_tx_cloned_nodes`), and subtree traversal visits (`max_tx_traversal_nodes`) per transaction without refunding charges on rollback.
+- **Pointer, diff output & schema-event preflight bounds:** Escaped ancestor RFC 6901 pointers contribute $B_{\text{ptr}} = \sum_j P_j$ bytes, bounded in every `OutputMode` by `max_pointer_bytes` (`64 KiB` default). Cumulative compact UTF-8 JSON wire bytes are checked preflight before allocating:
+  - Streaming parser (`ParserLimits.max_emitted_bytes` / CLI `--max-emitted-bytes`): `268,435,456` (`256 MiB`) default (`31` bytes fixed overhead for `add` and `35` bytes for `replace`; NDJSON batches split on item boundaries to fit `max_replay_line_bytes = 32 MiB`).
+  - RFC 6902 diffing (`DiffOptions` defaults: `max_depth: 256`, `max_ops: 1_000_000`, `emit_test_guards: false`, `max_output_bytes: 268_435_456` / `256 MiB`, `DEFAULT_DIFF_MAX_OUTPUT_BYTES`; TypeScript `maxDepth`, `maxOps`, `emitTestGuards`, `maxOutputBytes`): bounds cumulative canonical JSON output bytes across emitted operations (including `inverse` operations) and fails closed with `MaxOutputBytesExceeded`; exposed on the CLI via `--max-output-bytes` on `pjp diff` and `pjp validate`.
+  - Schema event tracking (`SchemaTrackerConfig.max_emitted_event_bytes` / `DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES` = `256 MiB`; TypeScript `maxEmittedEventBytes`): bounds cumulative canonical `SchemaEvent` wire bytes in `SchemaEventMode::AllEvents` (default, used by `pjp stream --schema` and `SchemaToolCallPatcher::with_defaults`). Setting `event_mode: SchemaEventMode::ViolationsOnly` (TypeScript `eventMode: "violations-only"`, used by `pjp validate` and `pjp validate --jsonl`) computes verdicts and the bounded pointer sample without building or charging discarded per-field events, charging only emitted `Violation` events against `max_emitted_event_bytes`.
+- **Bounded `InFlightState` defaults & completed-pointer sampling:** `InFlightState::default()` initializes `active_pointer: None`, `partial_string_pointer: None`, `completed_pointers: []`, `completed_count: 0`, `completed_pointers_truncated: false`, `live_frames: []`, `root_completed: false`, `root_failed: false`, and `root_active_nodes: []` (TypeScript camelCase equivalents). `SchemaStreamTracker` caps retained `completed_pointers` at `max_completed_pointers = 1_024` (`DEFAULT_MAX_COMPLETED_POINTERS`) and `max_completed_pointer_bytes = 65_536` (`64 KiB`, `DEFAULT_MAX_COMPLETED_POINTER_BYTES`), always tracking the exact total in `completed_count` (`completedCount`) and setting `completed_pointers_truncated = true` (`completedPointersTruncated`) once either sample limit is reached; when truncated, `pjp validate` includes `"completed_count"` and `"completed_pointers_truncated":true` alongside the bounded `"completed_pointers"` sample.
+- **DOM retention:** For untrusted or large streams consuming incremental patches or events, set **`retain_document_tree: false`** (`retainDocumentTree: false`, default in `pjp stream` and `pjp validate`). Retaining an in-memory tree allocates per-container structures whose allocator overhead varies across runtimes.
+- **Replay & transactional patch limits:** `ReplayEngine` and `BatchLogReplayer` preserve the strict untrusted `add`/`replace` op whitelist and finite per-session `ArrayShiftLimit` (`8,388,608` default, domain `0..=9,007,199,254,740,991`, no rollback refunds). `FullPatchLimits::default()` sets `max_tx_cloned_bytes: None` so `effective_max_tx_cloned_bytes()` derives the per-transaction `copy` byte cap from `replay.max_replay_doc_bytes` (`134,217,728` / `128 MiB` by default, or any caller-configured `max_replay_doc_bytes`; TypeScript `maxTxClonedBytes` likewise defaults to the resolved `maxReplayDocBytes`), alongside `max_tx_cloned_nodes: 1_000_000` (`maxTxClonedNodes`) and `max_tx_traversal_nodes: 4_000_000` (`maxTxTraversalNodes`), with zero refunds on rollback.
 - **Iterative stack safety:** Every tree traversal (`PartialJsonPatcher`, `ReplayEngine`, `FullPatchEngine`, `diff_rfc6902`, `apply_merge_patch`, `generate_merge_patch`, `json_rfc6902_equals`, `SchemaSpec::from_json_value`, `complete_provisional_with_schema`, and `JsonValue` drop/clone/eq/serialization) is iterative with explicit heap worklists and verified at 2,000+ nesting depth without stack overflow.
 - **Duplicate keys & surrogates:** Security-sensitive consumers should configure `RejectDuplicate` + `RejectLoneSurrogates` and act only on `VerifiedDocument`. `SchemaToolCallPatcher` and `pjp stream --schema` enforce `RejectDuplicate` automatically.
 
@@ -184,16 +188,17 @@ cargo run --offline --locked -p pjp-cli -- stream \
   --input-format sse-events --chunk-size 4 \
   fixtures/sse_envelopes/mode_a_two_scalars.sse > patches.ndjson
 
-# 2. Stream schema-guided typed SchemaEvents (defaults to RejectDuplicate & RawLexeme):
+# 2. Stream schema-guided typed SchemaEvents (defaults to RejectDuplicate, RawLexeme, and --max-emitted-bytes 268435456):
 cargo run --offline --locked -p pjp-cli -- stream \
   --input-format sse-envelope --sse-preset openai \
-  --schema tool_schema.json fixtures/sse_envelopes/openai_single_tool.sse
+  --schema tool_schema.json --max-emitted-bytes 268435456 \
+  fixtures/sse_envelopes/openai_single_tool.sse
 
 # 3. Replay untrusted NDJSON patch batches (add/replace whitelist + finite shift & byte caps):
 cargo run --offline --locked -p pjp-cli -- replay --max-array-shifts 8388608 patches.ndjson
 
-# 4. Generate RFC 6902 / bidirectional / RFC 7396 merge diffs (two-file or bounded --jsonl):
-cargo run --offline --locked -p pjp-cli -- diff from.json to.json > patch.json
+# 4. Generate RFC 6902 / bidirectional / RFC 7396 merge diffs (two-file or bounded --jsonl, --max-output-bytes defaults to 268435456):
+cargo run --offline --locked -p pjp-cli -- diff --max-output-bytes 268435456 from.json to.json > patch.json
 cargo run --offline --locked -p pjp-cli -- diff --inverse --emit-test-guards from.json to.json
 cargo run --offline --locked -p pjp-cli -- diff --merge-patch from.json to.json > merge.json
 cargo run --offline --locked -p pjp-cli -- diff --jsonl --max-line-bytes 65536 stream.jsonl
@@ -202,7 +207,7 @@ cargo run --offline --locked -p pjp-cli -- diff --jsonl --max-line-bytes 65536 s
 cargo run --offline --locked -p pjp-cli -- apply --patch patch.json --max-tx-cloned-bytes 1048576 from.json
 cargo run --offline --locked -p pjp-cli -- apply --merge-patch --patch merge.json from.json
 
-# 6. Validate raw JSON or bounded JSONL streams with optional JSON Schema:
+# 6. Validate raw JSON or bounded JSONL streams with optional JSON Schema (verdict-only tracking, bounded completed_pointers sample, --max-input-bytes & --max-output-bytes enforced):
 cargo run --offline --locked -p pjp-cli -- validate --schema tool_schema.json --jsonl records.jsonl
 
 # 7. Inspect syntactic RFC 8259 prefix closure in bounded memory:

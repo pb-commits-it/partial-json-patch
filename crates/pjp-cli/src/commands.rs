@@ -11,9 +11,9 @@ use partial_json_patch::{
     FullPatchEngine, FullPatchError, FullPatchLimits, FullPatchOp, InFlightState, JsonValue,
     MergePatchLimits, MergePatchNullPolicy, NumberMode, OutputMode, ParseError, ParserConfig,
     ParserLimits, PartialJsonPatcher, ReplayError, ReplayLimits, SchemaError, SchemaEvent,
-    SchemaLimits, SchemaSpec, SchemaStreamTracker, SchemaToolCallError, SchemaToolCallPatcher,
-    SchemaTrackerConfig, SchemaValidationMode, SplitBatchError, StringEmitMode,
-    DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
+    SchemaEventMode, SchemaLimits, SchemaSpec, SchemaStreamTracker, SchemaToolCallError,
+    SchemaToolCallPatcher, SchemaTrackerConfig, SchemaValidationMode, SplitBatchError,
+    StringEmitMode, DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
 };
 
 use crate::{
@@ -825,6 +825,7 @@ fn write_completed_pointers_field(state: &InFlightState, out: &mut Vec<u8>) {
 
 struct ValidateSliceOpts<'a> {
     schema_opt: Option<&'a SchemaSpec>,
+    any_schema: &'a SchemaSpec,
     diagnostic_only: bool,
     max_depth: usize,
     max_input_bytes: u64,
@@ -848,7 +849,7 @@ fn validate_single_slice_jsonl(
         limits: ParserLimits {
             max_depth: opts.max_depth,
             max_total_input_bytes: opts.max_input_bytes,
-            max_emitted_bytes: opts.max_emitted_bytes,
+            max_emitted_bytes: u64::MAX,
             ..ParserLimits::default()
         },
         ..ParserConfig::default()
@@ -861,25 +862,29 @@ fn validate_single_slice_jsonl(
             } else {
                 SchemaValidationMode::StrictFailClosed
             },
+            event_mode: SchemaEventMode::ViolationsOnly,
             retain_completed_values: false,
             max_emitted_event_bytes: opts.max_emitted_bytes,
             ..SchemaTrackerConfig::default()
         };
         let mut patcher = SchemaToolCallPatcher::new(schema.clone(), parser_cfg, tracker_cfg)
             .expect("validate enforces RejectDuplicate");
-        let mut violations: Vec<(String, &'static str, String)> = Vec::new();
+        let mut first_violation: Option<(String, &'static str, String)> = None;
 
         for chunk in line.chunks(opts.chunk_size.max(1)) {
             match patcher.push(chunk) {
                 Ok(out) => {
-                    for ev in out.schema_events {
-                        if let SchemaEvent::Violation {
-                            pointer,
-                            code,
-                            detail,
-                        } = ev
-                        {
-                            violations.push((pointer, code.as_str(), detail));
+                    if first_violation.is_none() {
+                        for ev in out.schema_events {
+                            if let SchemaEvent::Violation {
+                                pointer,
+                                code,
+                                detail,
+                            } = ev
+                            {
+                                first_violation = Some((pointer, code.as_str(), detail));
+                                break;
+                            }
                         }
                     }
                 }
@@ -890,26 +895,28 @@ fn validate_single_slice_jsonl(
         }
         match patcher.finish() {
             Ok(done) => {
-                for ev in done.schema_events {
-                    if let SchemaEvent::Violation {
-                        pointer,
-                        code,
-                        detail,
-                    } = ev
-                    {
-                        violations.push((pointer, code.as_str(), detail));
+                if first_violation.is_none() {
+                    for ev in done.schema_events {
+                        if let SchemaEvent::Violation {
+                            pointer,
+                            code,
+                            detail,
+                        } = ev
+                        {
+                            first_violation = Some((pointer, code.as_str(), detail));
+                            break;
+                        }
                     }
                 }
-                if !violations.is_empty() {
-                    let (ref ptr, code, ref detail) = violations[0];
+                if let Some((ptr, code, detail)) = first_violation {
                     out_buf.extend_from_slice(b"{\"line_index\":");
                     write_u64_ascii(line_index, out_buf);
                     out_buf.extend_from_slice(b",\"status\":\"error\",\"error_code\":");
                     write_json_escaped_str(code, out_buf);
                     out_buf.extend_from_slice(b",\"layer\":\"schema\",\"pointer\":");
-                    write_json_escaped_str(ptr, out_buf);
+                    write_json_escaped_str(&ptr, out_buf);
                     out_buf.extend_from_slice(b",\"detail\":");
-                    write_json_escaped_str(detail, out_buf);
+                    write_json_escaped_str(&detail, out_buf);
                     out_buf.extend_from_slice(b"}\n");
                     return EXIT_SYNTAX_OR_PROTOCOL;
                 }
@@ -926,12 +933,11 @@ fn validate_single_slice_jsonl(
         }
     } else {
         // Pure syntax validation + bounded completed pointers via root Any schema tracker.
-        let any_schema = SchemaSpec::from_json_bytes(b"{}", SchemaLimits::default())
-            .expect("empty object schema is valid");
         let mut patcher = PartialJsonPatcher::new(parser_cfg);
         let mut tracker = SchemaStreamTracker::new(
-            any_schema,
+            opts.any_schema.clone(),
             SchemaTrackerConfig {
+                event_mode: SchemaEventMode::ViolationsOnly,
                 retain_completed_values: false,
                 max_emitted_event_bytes: opts.max_emitted_bytes,
                 ..SchemaTrackerConfig::default()
@@ -1034,6 +1040,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
     let mut chunk_size: usize = 4096;
     let mut max_depth: usize = 256;
     let mut max_input_bytes: u64 = ParserLimits::default().max_total_input_bytes;
+    let mut max_output_bytes: usize = DEFAULT_DIFF_MAX_OUTPUT_BYTES;
     let mut max_emitted_bytes: u64 = DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES;
     let mut max_line_bytes: usize = ReplayLimits::default().max_replay_line_bytes;
     let mut input_path: Option<String> = None;
@@ -1086,6 +1093,12 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                     Err(c) => return c,
                 };
             }
+            "--max-output-bytes" => {
+                max_output_bytes = match parse_usize_flag(args, &mut i, arg) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+            }
             "--max-emitted-bytes" => {
                 max_emitted_bytes = match parse_u64_flag(args, &mut i, arg) {
                     Ok(v) => v,
@@ -1134,15 +1147,20 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
     };
 
     if jsonl {
+        let any_schema = SchemaSpec::from_json_bytes(b"{}", SchemaLimits::default())
+            .expect("empty object schema is valid");
         let stdout = io::stdout();
         let mut out = BufWriter::new(stdout.lock());
         let mut line_index: u64 = 0;
         let mut worst_code: u8 = EXIT_OK;
         let mut line_out = Vec::new();
+        let mut emitted_output_bytes: usize = 0;
+        let mut output_limit_exceeded = false;
         let mut write_failed = false;
 
         let slice_opts = ValidateSliceOpts {
             schema_opt: schema_opt.as_ref(),
+            any_schema: &any_schema,
             diagnostic_only,
             max_depth,
             max_input_bytes,
@@ -1156,6 +1174,19 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             }
             line_out.clear();
             let code = validate_single_slice_jsonl(line_index, line, &slice_opts, &mut line_out);
+            let next_output_bytes = emitted_output_bytes.saturating_add(line_out.len());
+            if next_output_bytes > max_output_bytes {
+                let _ = out.flush();
+                let _ = emit_full_patch_error_and_code(
+                    &FullPatchError::MaxOutputBytesExceeded,
+                    "validate",
+                );
+                output_limit_exceeded = true;
+                return Err(ReplayError::InvalidBatchJson(
+                    "max_output_bytes exceeded".to_owned(),
+                ));
+            }
+            emitted_output_bytes = next_output_bytes;
             if code == EXIT_LIMIT || (code == EXIT_SYNTAX_OR_PROTOCOL && worst_code == EXIT_OK) {
                 worst_code = code;
             }
@@ -1170,6 +1201,9 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             Ok(())
         });
 
+        if output_limit_exceeded {
+            return EXIT_LIMIT;
+        }
         if write_failed {
             return EXIT_SYNTAX_OR_PROTOCOL;
         }
@@ -1205,7 +1239,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
         limits: ParserLimits {
             max_depth,
             max_total_input_bytes: max_input_bytes,
-            max_emitted_bytes,
+            max_emitted_bytes: u64::MAX,
             ..ParserLimits::default()
         },
         ..ParserConfig::default()
@@ -1221,6 +1255,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             } else {
                 SchemaValidationMode::StrictFailClosed
             },
+            event_mode: SchemaEventMode::ViolationsOnly,
             retain_completed_values: false,
             max_emitted_event_bytes: max_emitted_bytes,
             ..SchemaTrackerConfig::default()
@@ -1265,8 +1300,17 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                     }
                 }
                 if !violations.is_empty() {
+                    let mut diag_bytes: usize = 0;
                     for v in &violations {
-                        write_stderr_line(&v.to_canonical_json());
+                        let line = v.to_canonical_json();
+                        diag_bytes = diag_bytes.saturating_add(line.len().saturating_add(1));
+                        if diag_bytes > max_output_bytes {
+                            return emit_full_patch_error_and_code(
+                                &FullPatchError::MaxOutputBytesExceeded,
+                                "validate",
+                            );
+                        }
+                        write_stderr_line(&line);
                     }
                     return EXIT_SYNTAX_OR_PROTOCOL;
                 }
@@ -1276,6 +1320,12 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                 write_u64_ascii(total_bytes, &mut out_bytes);
                 write_completed_pointers_field(&state, &mut out_bytes);
                 out_bytes.extend_from_slice(b"}\n");
+                if out_bytes.len() > max_output_bytes {
+                    return emit_full_patch_error_and_code(
+                        &FullPatchError::MaxOutputBytesExceeded,
+                        "validate",
+                    );
+                }
                 let stdout = io::stdout();
                 let mut lock = stdout.lock();
                 write_and_flush_bytes(&mut lock, &out_bytes)
@@ -1290,6 +1340,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
         let mut tracker = SchemaStreamTracker::new(
             any_schema,
             SchemaTrackerConfig {
+                event_mode: SchemaEventMode::ViolationsOnly,
                 retain_completed_values: false,
                 max_emitted_event_bytes: max_emitted_bytes,
                 ..SchemaTrackerConfig::default()
@@ -1324,6 +1375,12 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                 write_u64_ascii(patcher.bytes_consumed(), &mut out_bytes);
                 write_completed_pointers_field(&state, &mut out_bytes);
                 out_bytes.extend_from_slice(b"}\n");
+                if out_bytes.len() > max_output_bytes {
+                    return emit_full_patch_error_and_code(
+                        &FullPatchError::MaxOutputBytesExceeded,
+                        "validate",
+                    );
+                }
                 let stdout = io::stdout();
                 let mut lock = stdout.lock();
                 write_and_flush_bytes(&mut lock, &out_bytes)

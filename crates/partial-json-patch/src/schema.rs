@@ -18,8 +18,7 @@ use crate::rfc_patch::{
     cmp_canonical_decimal, is_mathematical_integer, json_rfc6902_equals, CanonicalDecimal,
 };
 use crate::value::{
-    json_escaped_content_len, write_json_escaped_str, write_u64_ascii, JsonNumber, JsonValue,
-    VerifiedDocument,
+    json_escaped_content_len, write_json_escaped_str, JsonNumber, JsonValue, VerifiedDocument,
 };
 use crate::{
     DuplicateKeyPolicy, OutputMode, ParserConfig, ParserLimits, PartialJsonPatcher, StringEmitMode,
@@ -1120,6 +1119,23 @@ pub enum SchemaValidationMode {
     DiagnosticCollect,
 }
 
+/// Controls which [`SchemaEvent`] variants [`SchemaStreamTracker`] constructs
+/// and charges against [`SchemaTrackerConfig::max_emitted_event_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchemaEventMode {
+    /// Emit all typed events (`FieldStarted`, `FieldStringDelta`,
+    /// `FieldCompleted`, `RequiredFieldsReady`, `Violation`) and charge each
+    /// event's canonical JSON wire bytes against `max_emitted_event_bytes`.
+    #[default]
+    AllEvents,
+    /// Compute verdicts, live frame state, and the bounded `completed_pointers`
+    /// sample without building or charging discarded per-field events
+    /// (`FieldStarted`, `FieldStringDelta`, `FieldCompleted`,
+    /// `RequiredFieldsReady`). Only `Violation` events are constructed and
+    /// charged against `max_emitted_event_bytes`.
+    ViolationsOnly,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RetainedValueOverflowPolicy {
     #[default]
@@ -1138,6 +1154,8 @@ pub const DEFAULT_MAX_COMPLETED_POINTER_BYTES: usize = 65_536;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaTrackerConfig {
     pub validation_mode: SchemaValidationMode,
+    /// Whether to emit all per-field [`SchemaEvent`]s or only [`SchemaEvent::Violation`]s.
+    pub event_mode: SchemaEventMode,
     pub retain_completed_values: bool,
     pub max_tracked_value_bytes: usize,
     pub max_total_retained_value_bytes: usize,
@@ -1155,6 +1173,7 @@ impl Default for SchemaTrackerConfig {
     fn default() -> Self {
         Self {
             validation_mode: SchemaValidationMode::StrictFailClosed,
+            event_mode: SchemaEventMode::AllEvents,
             retain_completed_values: true,
             max_tracked_value_bytes: 1_048_576,         // 1 MiB
             max_total_retained_value_bytes: 16_777_216, // 16 MiB
@@ -1446,6 +1465,15 @@ fn ascii_usize_len(mut n: usize) -> usize {
 }
 
 #[inline]
+fn slot_raw_pointer_len(slot: &ParentSlot) -> usize {
+    match slot {
+        ParentSlot::Root => 0,
+        ParentSlot::ObjectKey(k) => rfc6901_key_segment_len(k),
+        ParentSlot::ArrayIndex(idx) => 1usize.saturating_add(ascii_usize_len(*idx)),
+    }
+}
+
+#[inline]
 fn slot_escaped_pointer_len(slot: &ParentSlot) -> usize {
     match slot {
         ParentSlot::Root => 0,
@@ -1465,9 +1493,36 @@ fn slot_escaped_pointer_len(slot: &ParentSlot) -> usize {
     }
 }
 
+fn append_slot_pointer_segment(slot: &ParentSlot, out: &mut String) {
+    match slot {
+        ParentSlot::Root => {}
+        ParentSlot::ObjectKey(k) => {
+            append_rfc6901_key_segment(k, out);
+        }
+        ParentSlot::ArrayIndex(idx) => {
+            out.push('/');
+            let mut buf = [0u8; 20];
+            let mut n = *idx;
+            let mut pos = buf.len();
+            if n == 0 {
+                pos -= 1;
+                buf[pos] = b'0';
+            } else {
+                while n > 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+            }
+            out.push_str(std::str::from_utf8(&buf[pos..]).expect("ASCII index"));
+        }
+    }
+}
+
 struct TrackerFrame {
     id: u64,
-    pointer: String,
+    pointer: Option<String>,
+    pointer_raw_len: usize,
     pointer_escaped_len: usize,
     slot: ParentSlot,
     kind: ValueKind,
@@ -1505,15 +1560,57 @@ fn child_pointer_from_slot(parent_ptr: &str, slot: &ParentSlot) -> String {
             s
         }
         ParentSlot::ArrayIndex(idx) => {
-            let mut s = String::with_capacity(parent_ptr.len() + 21);
+            let mut s = String::with_capacity(parent_ptr.len() + 1 + ascii_usize_len(*idx));
             s.push_str(parent_ptr);
-            s.push('/');
-            let mut buf = Vec::with_capacity(20);
-            write_u64_ascii(*idx as u64, &mut buf);
-            s.push_str(std::str::from_utf8(&buf).expect("ASCII index"));
+            append_slot_pointer_segment(&ParentSlot::ArrayIndex(*idx), &mut s);
             s
         }
     }
+}
+
+fn materialize_frame_pointer_slice(frames: &[TrackerFrame], idx: usize) -> String {
+    if let Some(ref ptr) = frames[idx].pointer {
+        return ptr.clone();
+    }
+    let mut s = String::with_capacity(frames[idx].pointer_raw_len);
+    for f in &frames[..=idx] {
+        append_slot_pointer_segment(&f.slot, &mut s);
+    }
+    debug_assert_eq!(s.len(), frames[idx].pointer_raw_len);
+    s
+}
+
+fn materialize_child_pointer_slice(
+    frames: &[TrackerFrame],
+    slot: &ParentSlot,
+    raw_len: usize,
+) -> String {
+    if let Some(parent) = frames.last() {
+        if let Some(ref ptr) = parent.pointer {
+            return child_pointer_from_slot(ptr, slot);
+        }
+        let mut s = String::with_capacity(raw_len);
+        for f in frames {
+            append_slot_pointer_segment(&f.slot, &mut s);
+        }
+        append_slot_pointer_segment(slot, &mut s);
+        debug_assert_eq!(s.len(), raw_len);
+        s
+    } else {
+        child_pointer_from_slot("", slot)
+    }
+}
+
+fn resolve_popped_frame_pointer<'a>(
+    frames: &[TrackerFrame],
+    cached: &'a mut Option<String>,
+    slot: &ParentSlot,
+    raw_len: usize,
+) -> &'a str {
+    if cached.is_none() {
+        *cached = Some(materialize_child_pointer_slice(frames, slot, raw_len));
+    }
+    cached.as_deref().expect("just populated")
 }
 
 fn actual_value_type(val: &JsonValue) -> &'static str {
@@ -1769,7 +1866,7 @@ impl SchemaStreamTracker {
             .frames
             .last()
             .filter(|f| f.kind == ValueKind::String)
-            .map(|f| f.pointer.clone());
+            .map(|_| materialize_frame_pointer_slice(&self.frames, self.frames.len() - 1));
         let mut completed_pointers = self.completed_pointers.clone();
         completed_pointers.sort();
         completed_pointers.dedup();
@@ -1820,6 +1917,23 @@ impl SchemaStreamTracker {
         self.fused = false;
     }
 
+    fn frame_pointer(&self, idx: usize) -> String {
+        materialize_frame_pointer_slice(&self.frames, idx)
+    }
+
+    fn child_pointer_at_top(&self, slot: &ParentSlot) -> String {
+        let parent_raw = self.frames.last().map(|f| f.pointer_raw_len).unwrap_or(0);
+        let raw_len = parent_raw.saturating_add(slot_raw_pointer_len(slot));
+        materialize_child_pointer_slice(&self.frames, slot, raw_len)
+    }
+
+    fn child_pointer_at_frame(&self, frame_idx: usize, slot: &ParentSlot) -> String {
+        let raw_len = self.frames[frame_idx]
+            .pointer_raw_len
+            .saturating_add(slot_raw_pointer_len(slot));
+        materialize_child_pointer_slice(&self.frames[..=frame_idx], slot, raw_len)
+    }
+
     fn charge_event_bytes(&mut self, delta: usize) -> Result<(), SchemaError> {
         let next = self.emitted_event_bytes.saturating_add(delta as u64);
         if next > self.cfg.max_emitted_event_bytes {
@@ -1844,6 +1958,23 @@ impl SchemaStreamTracker {
         }
         self.completed_pointers_bytes = next_bytes;
         self.completed_pointers.push(pointer.to_owned());
+    }
+
+    fn record_completed_child_pointer_lazy(&mut self, slot: &ParentSlot, raw_len: usize) {
+        self.completed_count = self.completed_count.saturating_add(1);
+        if self.completed_pointers_truncated {
+            return;
+        }
+        let next_bytes = self.completed_pointers_bytes.saturating_add(raw_len);
+        if self.completed_pointers.len() >= self.cfg.max_completed_pointers
+            || next_bytes > self.cfg.max_completed_pointer_bytes
+        {
+            self.completed_pointers_truncated = true;
+            return;
+        }
+        let pointer = materialize_child_pointer_slice(&self.frames, slot, raw_len);
+        self.completed_pointers_bytes = next_bytes;
+        self.completed_pointers.push(pointer);
     }
 
     fn outermost_any_of_idx(&self) -> Option<usize> {
@@ -1898,7 +2029,7 @@ impl SchemaStreamTracker {
             if !self.frames[outer_idx].any_of_emitted {
                 self.frames[outer_idx].any_of_emitted = true;
                 self.frames[outer_idx].failed = true;
-                let ptr = self.frames[outer_idx].pointer.clone();
+                let ptr = self.frame_pointer(outer_idx);
                 self.emit_violation(
                     ptr,
                     SchemaViolationCode::AnyOfNoMatch,
@@ -1971,7 +2102,7 @@ impl SchemaStreamTracker {
                     self.frames[curr_parent_idx].active_nodes.clear();
                     self.frames[curr_parent_idx].failed = true;
                     if curr_parent_idx == 0 || !self.has_any_of_at_or_above(curr_parent_idx - 1) {
-                        let ptr = self.frames[curr_parent_idx].pointer.clone();
+                        let ptr = self.frame_pointer(curr_parent_idx);
                         self.report_any_of_emptied(&ptr, out)?;
                         if curr_parent_idx > 0 {
                             self.frames[curr_parent_idx - 1].failed = true;
@@ -2012,6 +2143,9 @@ impl SchemaStreamTracker {
         frame_idx: usize,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
+        if self.cfg.event_mode == SchemaEventMode::ViolationsOnly {
+            return Ok(());
+        }
         let (ptr_esc_len, pointer, satisfied) = {
             let frame = &self.frames[frame_idx];
             if frame.kind != ValueKind::Object || frame.failed || frame.required_ready_emitted {
@@ -2034,7 +2168,11 @@ impl SchemaStreamTracker {
                 return Ok(());
             }
             let satisfied: Vec<String> = required.iter().cloned().collect();
-            (frame.pointer_escaped_len, frame.pointer.clone(), satisfied)
+            (
+                frame.pointer_escaped_len,
+                materialize_frame_pointer_slice(&self.frames, frame_idx),
+                satisfied,
+            )
         };
 
         let mut sat_bytes = 0usize;
@@ -2090,7 +2228,7 @@ impl SchemaStreamTracker {
                 if !self.frames[parent_idx].seen_keys.insert(k.to_string()) {
                     self.frames[parent_idx].failed = true;
                     self.frames[parent_idx].duplicate_key_seen = true;
-                    let child_ptr = child_pointer_from_slot(&self.frames[parent_idx].pointer, slot);
+                    let child_ptr = self.child_pointer_at_frame(parent_idx, slot);
                     self.emit_violation(
                         child_ptr,
                         SchemaViolationCode::DuplicateKey,
@@ -2189,7 +2327,7 @@ impl SchemaStreamTracker {
                         out,
                     )?;
                 } else {
-                    let ptr = self.frames[parent_idx].pointer.clone();
+                    let ptr = self.frame_pointer(parent_idx);
                     self.report_any_of_emptied(&ptr, out)?;
                     if parent_idx > 0 {
                         self.frames[parent_idx - 1].failed = true;
@@ -2205,7 +2343,7 @@ impl SchemaStreamTracker {
                 // Outside any enclosing anyOf: report specific violation and keep parent candidate!
                 self.frames[parent_idx].failed = true;
                 if unknown_prop_hit {
-                    let child_ptr = child_pointer_from_slot(&self.frames[parent_idx].pointer, slot);
+                    let child_ptr = self.child_pointer_at_frame(parent_idx, slot);
                     self.emit_violation(
                         child_ptr,
                         SchemaViolationCode::UnknownProperty,
@@ -2215,7 +2353,7 @@ impl SchemaStreamTracker {
                 } else if let Some((actual, max_it)) = array_too_long_hit {
                     if !self.frames[parent_idx].array_too_long_emitted {
                         self.frames[parent_idx].array_too_long_emitted = true;
-                        let parent_ptr = self.frames[parent_idx].pointer.clone();
+                        let parent_ptr = self.frame_pointer(parent_idx);
                         self.emit_violation(
                             parent_ptr,
                             SchemaViolationCode::ArrayTooLong,
@@ -2318,24 +2456,29 @@ impl SchemaStreamTracker {
         kind: ValueKind,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
-        let parent_esc_len = self
+        let (parent_raw_len, parent_esc_len) = self
             .frames
             .last()
-            .map(|f| f.pointer_escaped_len)
-            .unwrap_or(0);
+            .map(|f| (f.pointer_raw_len, f.pointer_escaped_len))
+            .unwrap_or((0, 0));
+        let pointer_raw_len = parent_raw_len.saturating_add(slot_raw_pointer_len(slot));
         let pointer_escaped_len = parent_esc_len.saturating_add(slot_escaped_pointer_len(slot));
-        let started_wire = 53usize
-            .saturating_add(pointer_escaped_len)
-            .saturating_add(kind.as_str().len());
-        self.charge_event_bytes(started_wire)?;
 
-        let parent_ptr = self.frames.last().map(|f| f.pointer.as_str()).unwrap_or("");
-        let pointer = child_pointer_from_slot(parent_ptr, slot);
-
-        out.push(SchemaEvent::FieldStarted {
-            pointer: pointer.clone(),
-            value_kind: kind,
-        });
+        let emit_all = self.cfg.event_mode == SchemaEventMode::AllEvents;
+        let pointer_opt = if emit_all {
+            let started_wire = 53usize
+                .saturating_add(pointer_escaped_len)
+                .saturating_add(kind.as_str().len());
+            self.charge_event_bytes(started_wire)?;
+            let pointer = materialize_child_pointer_slice(&self.frames, slot, pointer_raw_len);
+            out.push(SchemaEvent::FieldStarted {
+                pointer: pointer.clone(),
+                value_kind: kind,
+            });
+            Some(pointer)
+        } else {
+            None
+        };
 
         let ChildEntry {
             active: initial_active,
@@ -2372,8 +2515,11 @@ impl SchemaStreamTracker {
                 any_of_emitted = true;
             } else if from_any_of {
                 any_of_emitted = true;
+                let ptr = pointer_opt
+                    .clone()
+                    .unwrap_or_else(|| self.child_pointer_at_top(slot));
                 self.emit_violation(
-                    pointer.clone(),
+                    ptr,
                     SchemaViolationCode::AnyOfNoMatch,
                     "value matched 0 anyOf branches".to_owned(),
                     out,
@@ -2404,7 +2550,10 @@ impl SchemaStreamTracker {
                         ),
                     ),
                 };
-                self.emit_violation(pointer.clone(), code, detail, out)?;
+                let ptr = pointer_opt
+                    .clone()
+                    .unwrap_or_else(|| self.child_pointer_at_top(slot));
+                self.emit_violation(ptr, code, detail, out)?;
                 if !self.frames.is_empty() {
                     let parent_idx = self.frames.len() - 1;
                     self.frames[parent_idx].failed = true;
@@ -2493,8 +2642,11 @@ impl SchemaStreamTracker {
                     self.drop_builder_and_ancestors(self.frames.len() - 1);
                 }
                 if self.cfg.retained_value_overflow == RetainedValueOverflowPolicy::FailClosed {
+                    let ptr = pointer_opt
+                        .clone()
+                        .unwrap_or_else(|| self.child_pointer_at_top(slot));
                     self.emit_violation(
-                        pointer.clone(),
+                        ptr,
                         SchemaViolationCode::RetainedValueBudgetExceeded,
                         "aggregate retained value budget exceeded".to_owned(),
                         out,
@@ -2508,7 +2660,8 @@ impl SchemaStreamTracker {
 
         self.frames.push(TrackerFrame {
             id,
-            pointer,
+            pointer: pointer_opt,
+            pointer_raw_len,
             pointer_escaped_len,
             slot: slot.clone(),
             kind,
@@ -2545,18 +2698,27 @@ impl SchemaStreamTracker {
         };
         debug_assert_eq!(self.frames[frame_idx].id, id);
 
-        let delta_esc = json_escaped_content_len(delta);
-        let ptr_esc_len = self.frames[frame_idx].pointer_escaped_len;
-        let delta_wire = 53usize
-            .saturating_add(ptr_esc_len)
-            .saturating_add(delta_esc);
-        self.charge_event_bytes(delta_wire)?;
+        let emit_all = self.cfg.event_mode == SchemaEventMode::AllEvents;
+        let need_delta_esc = emit_all || self.frames[frame_idx].builder.is_some();
+        let delta_esc = if need_delta_esc {
+            json_escaped_content_len(delta)
+        } else {
+            0
+        };
 
-        let pointer = self.frames[frame_idx].pointer.clone();
-        out.push(SchemaEvent::FieldStringDelta {
-            pointer: pointer.clone(),
-            delta: delta.to_owned(),
-        });
+        if emit_all {
+            let ptr_esc_len = self.frames[frame_idx].pointer_escaped_len;
+            let delta_wire = 53usize
+                .saturating_add(ptr_esc_len)
+                .saturating_add(delta_esc);
+            self.charge_event_bytes(delta_wire)?;
+
+            let pointer = self.frame_pointer(frame_idx);
+            out.push(SchemaEvent::FieldStringDelta {
+                pointer,
+                delta: delta.to_owned(),
+            });
+        }
 
         // Update bounded exact-string matcher independent of value retention.
         if let Some(matcher) = &mut self.frames[frame_idx].exact_string_matcher {
@@ -2582,8 +2744,9 @@ impl SchemaStreamTracker {
         if overflow {
             self.drop_builder_and_ancestors(frame_idx);
             if self.cfg.retained_value_overflow == RetainedValueOverflowPolicy::FailClosed {
+                let pointer = self.frame_pointer(frame_idx);
                 self.emit_violation(
-                    pointer.clone(),
+                    pointer,
                     SchemaViolationCode::RetainedValueBudgetExceeded,
                     "aggregate retained value budget exceeded".to_owned(),
                     out,
@@ -2630,6 +2793,7 @@ impl SchemaStreamTracker {
                     let slot = self.frames[frame_idx].slot.clone();
                     self.propagate_child_survival(frame_idx - 1, &pmap, &surviving, &slot, out)?;
                 } else {
+                    let pointer = self.frame_pointer(frame_idx);
                     self.report_any_of_emptied(&pointer, out)?;
                     if frame_idx > 0 {
                         self.frames[frame_idx - 1].failed = true;
@@ -2640,6 +2804,7 @@ impl SchemaStreamTracker {
                 if !self.frames[frame_idx].string_too_long_emitted {
                     self.frames[frame_idx].string_too_long_emitted = true;
                     let max_l = max_len_breached.unwrap_or(0);
+                    let pointer = self.frame_pointer(frame_idx);
                     self.emit_violation(
                         pointer,
                         SchemaViolationCode::StringTooLong,
@@ -2670,11 +2835,67 @@ impl SchemaStreamTracker {
         value: &JsonValue,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
-        let parent_esc_len = self
+        let emit_all = self.cfg.event_mode == SchemaEventMode::AllEvents;
+
+        // Zero-allocation fast path for non-retained, verdict-only scalars in a
+        // single non-anyOf Array / Any frame (e.g. multi-million-element dense arrays).
+        if !emit_all
+            && !self.cfg.retain_completed_values
+            && matches!(slot, ParentSlot::ArrayIndex(_))
+            && !self.frames.is_empty()
+        {
+            let parent_idx = self.frames.len() - 1;
+            if self.frames[parent_idx].active_nodes.len() == 1
+                && self.frames[parent_idx].exact_active.is_empty()
+                && !self.has_any_of_at_or_above(parent_idx)
+            {
+                let &parent_nid = self.frames[parent_idx]
+                    .active_nodes
+                    .iter()
+                    .next()
+                    .expect("len == 1");
+                let child_root_opt = match self.schema.node(parent_nid) {
+                    SchemaNode::Any { .. } => Some(ANY_NODE_ID),
+                    SchemaNode::Array {
+                        items, max_items, ..
+                    } => {
+                        let next_count = self.frames[parent_idx].item_count + 1;
+                        if max_items.is_some_and(|m| next_count > m) {
+                            None
+                        } else {
+                            Some(items.unwrap_or(ANY_NODE_ID))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(child_root) = child_root_opt {
+                    let expanded = self.schema.expanded(child_root);
+                    if expanded.len() == 1 && !self.schema.is_any_of(child_root) {
+                        let child_nid = expanded[0];
+                        self.frames[parent_idx].item_count += 1;
+                        let ptr_raw_len = self.frames[parent_idx]
+                            .pointer_raw_len
+                            .saturating_add(slot_raw_pointer_len(slot));
+                        self.record_completed_child_pointer_lazy(slot, ptr_raw_len);
+                        if let Some((code, detail)) =
+                            evaluate_scalar_against_node(value, self.schema.node(child_nid))
+                        {
+                            let pointer = self.child_pointer_at_top(slot);
+                            self.emit_violation(pointer, code, detail, out)?;
+                            self.frames[parent_idx].failed = true;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let (parent_raw_len, parent_esc_len) = self
             .frames
             .last()
-            .map(|f| f.pointer_escaped_len)
-            .unwrap_or(0);
+            .map(|f| (f.pointer_raw_len, f.pointer_escaped_len))
+            .unwrap_or((0, 0));
+        let ptr_raw_len = parent_raw_len.saturating_add(slot_raw_pointer_len(slot));
         let ptr_esc_len = parent_esc_len.saturating_add(slot_escaped_pointer_len(slot));
 
         let ChildEntry {
@@ -2708,34 +2929,58 @@ impl SchemaStreamTracker {
             }
         }
 
-        // Preflight event byte budget BEFORE allocating the child pointer string.
-        let val_bytes = value.canonical_utf8_len();
-        let will_retain_emitted = self.cfg.retain_completed_values
-            && val_bytes <= self.cfg.max_tracked_value_bytes
-            && self.total_retained_bytes.saturating_add(val_bytes)
-                <= self.cfg.max_total_retained_value_bytes;
-        let completed_wire = if will_retain_emitted {
-            48usize
-                .saturating_add(ptr_esc_len)
-                .saturating_add(val_bytes)
+        let val_bytes = if self.cfg.retain_completed_values {
+            value.canonical_utf8_len()
         } else {
-            60usize.saturating_add(ptr_esc_len)
+            0
         };
-        self.charge_event_bytes(completed_wire)?;
 
-        let parent_ptr = self.frames.last().map(|f| f.pointer.as_str()).unwrap_or("");
-        let pointer = child_pointer_from_slot(parent_ptr, slot);
+        let mut pointer_opt: Option<String> = None;
+        if emit_all {
+            // Preflight event byte budget BEFORE allocating the child pointer string.
+            let will_retain_emitted = self.cfg.retain_completed_values
+                && val_bytes <= self.cfg.max_tracked_value_bytes
+                && self.total_retained_bytes.saturating_add(val_bytes)
+                    <= self.cfg.max_total_retained_value_bytes;
+            let completed_wire = if will_retain_emitted {
+                48usize
+                    .saturating_add(ptr_esc_len)
+                    .saturating_add(val_bytes)
+            } else {
+                60usize.saturating_add(ptr_esc_len)
+            };
+            self.charge_event_bytes(completed_wire)?;
 
-        // Retain value under per-value, in-flight, and aggregate budgets.
-        if let Some(parent_idx) = self.frames.len().checked_sub(1) {
-            self.attach_completed_to_parent(parent_idx, slot, value, val_bytes, &pointer, out)?;
+            let pointer = materialize_child_pointer_slice(&self.frames, slot, ptr_raw_len);
+            if self.cfg.retain_completed_values {
+                if let Some(parent_idx) = self.frames.len().checked_sub(1) {
+                    self.attach_completed_to_parent(
+                        parent_idx, slot, value, val_bytes, &pointer, out,
+                    )?;
+                }
+            }
+            let emitted_val = if self.cfg.retain_completed_values {
+                self.emit_completed_value(value.clone(), val_bytes, &pointer, out)?
+            } else {
+                None
+            };
+            out.push(SchemaEvent::FieldCompleted {
+                pointer: pointer.clone(),
+                value: emitted_val,
+            });
+            self.record_completed_pointer(&pointer);
+            pointer_opt = Some(pointer);
+        } else if self.cfg.retain_completed_values {
+            let pointer = materialize_child_pointer_slice(&self.frames, slot, ptr_raw_len);
+            if let Some(parent_idx) = self.frames.len().checked_sub(1) {
+                self.attach_completed_to_parent(parent_idx, slot, value, val_bytes, &pointer, out)?;
+            }
+            let _ = self.emit_completed_value(value.clone(), val_bytes, &pointer, out)?;
+            self.record_completed_pointer(&pointer);
+            pointer_opt = Some(pointer);
+        } else {
+            self.record_completed_child_pointer_lazy(slot, ptr_raw_len);
         }
-        let emitted_val = self.emit_completed_value(value.clone(), val_bytes, &pointer, out)?;
-        out.push(SchemaEvent::FieldCompleted {
-            pointer: pointer.clone(),
-            value: emitted_val,
-        });
-        self.record_completed_pointer(&pointer);
 
         if parent_already_failed || initial_active.is_empty() {
             if self.frames.is_empty() {
@@ -2781,8 +3026,9 @@ impl SchemaStreamTracker {
                     out,
                 )?;
             } else if from_any_of {
+                let ptr = pointer_opt.unwrap_or_else(|| self.child_pointer_at_top(slot));
                 self.emit_violation(
-                    pointer,
+                    ptr,
                     SchemaViolationCode::AnyOfNoMatch,
                     "value matched 0 anyOf branches".to_owned(),
                     out,
@@ -2791,7 +3037,8 @@ impl SchemaStreamTracker {
                     self.frames[parent_idx].failed = true;
                 }
             } else if let Some((code, detail)) = first_err {
-                self.emit_violation(pointer, code, detail, out)?;
+                let ptr = pointer_opt.unwrap_or_else(|| self.child_pointer_at_top(slot));
+                self.emit_violation(ptr, code, detail, out)?;
                 if let Some(parent_idx) = self.frames.len().checked_sub(1) {
                     self.frames[parent_idx].failed = true;
                 }
@@ -2810,6 +3057,9 @@ impl SchemaStreamTracker {
         };
         debug_assert_eq!(frame.id, id);
 
+        let emit_all = self.cfg.event_mode == SchemaEventMode::AllEvents;
+        let mut cached_frame_ptr = frame.pointer;
+
         // Extract built value (releasing its in-flight bytes) and attach to parent builder.
         let built_pair = frame.builder.map(|b| {
             let (v, bytes) = b.into_json_value();
@@ -2819,37 +3069,59 @@ impl SchemaStreamTracker {
 
         if let Some(parent_idx) = self.frames.len().checked_sub(1) {
             if let Some((ref v, bytes)) = built_pair {
-                self.attach_completed_to_parent(
-                    parent_idx,
+                let fptr = resolve_popped_frame_pointer(
+                    &self.frames,
+                    &mut cached_frame_ptr,
                     &frame.slot,
-                    v,
-                    bytes,
-                    &frame.pointer,
-                    out,
-                )?;
-            } else {
+                    frame.pointer_raw_len,
+                )
+                .to_owned();
+                self.attach_completed_to_parent(parent_idx, &frame.slot, v, bytes, &fptr, out)?;
+            } else if self.cfg.retain_completed_values {
                 self.drop_builder_and_ancestors(parent_idx);
             }
         }
 
         let emitted_val = match built_pair {
-            Some((v, bytes)) => self.emit_completed_value(v, bytes, &frame.pointer, out)?,
+            Some((v, bytes)) => {
+                let fptr = resolve_popped_frame_pointer(
+                    &self.frames,
+                    &mut cached_frame_ptr,
+                    &frame.slot,
+                    frame.pointer_raw_len,
+                )
+                .to_owned();
+                self.emit_completed_value(v, bytes, &fptr, out)?
+            }
             None => None,
         };
 
-        let completed_wire = match &emitted_val {
-            Some(v) => 48usize
-                .saturating_add(frame.pointer_escaped_len)
-                .saturating_add(v.canonical_utf8_len()),
-            None => 60usize.saturating_add(frame.pointer_escaped_len),
-        };
-        self.charge_event_bytes(completed_wire)?;
+        if emit_all {
+            let completed_wire = match &emitted_val {
+                Some(v) => 48usize
+                    .saturating_add(frame.pointer_escaped_len)
+                    .saturating_add(v.canonical_utf8_len()),
+                None => 60usize.saturating_add(frame.pointer_escaped_len),
+            };
+            self.charge_event_bytes(completed_wire)?;
 
-        out.push(SchemaEvent::FieldCompleted {
-            pointer: frame.pointer.clone(),
-            value: emitted_val,
-        });
-        self.record_completed_pointer(&frame.pointer);
+            let fptr = resolve_popped_frame_pointer(
+                &self.frames,
+                &mut cached_frame_ptr,
+                &frame.slot,
+                frame.pointer_raw_len,
+            )
+            .to_owned();
+            out.push(SchemaEvent::FieldCompleted {
+                pointer: fptr.clone(),
+                value: emitted_val,
+            });
+            self.record_completed_pointer(&fptr);
+        } else if let Some(ref fptr) = cached_frame_ptr {
+            self.record_completed_pointer(fptr);
+        } else {
+            self.record_completed_child_pointer_lazy(&frame.slot, frame.pointer_raw_len);
+        }
 
         // Finalize retention-independent exact-value matches and propagate to parent.
         let mut surviving_exact: BTreeSet<ExactId> = BTreeSet::new();
@@ -2907,8 +3179,15 @@ impl SchemaStreamTracker {
                             if frame.char_len < *min_l {
                                 ok = false;
                                 if !in_any_of {
+                                    let fptr = resolve_popped_frame_pointer(
+                                        &self.frames,
+                                        &mut cached_frame_ptr,
+                                        &frame.slot,
+                                        frame.pointer_raw_len,
+                                    )
+                                    .to_owned();
                                     leaf_violations.push((
-                                        frame.pointer.clone(),
+                                        fptr,
                                         SchemaViolationCode::StringTooShort,
                                         format!(
                                             "string length {} < minLength {}",
@@ -2936,8 +3215,15 @@ impl SchemaStreamTracker {
                             if !matched_enum {
                                 ok = false;
                                 if !in_any_of {
+                                    let fptr = resolve_popped_frame_pointer(
+                                        &self.frames,
+                                        &mut cached_frame_ptr,
+                                        &frame.slot,
+                                        frame.pointer_raw_len,
+                                    )
+                                    .to_owned();
                                     leaf_violations.push((
-                                        frame.pointer.clone(),
+                                        fptr,
                                         SchemaViolationCode::EnumMismatch,
                                         "value not in enum".to_owned(),
                                     ));
@@ -2957,8 +3243,15 @@ impl SchemaStreamTracker {
                             if frame.item_count < *min_it {
                                 ok = false;
                                 if !in_any_of {
+                                    let fptr = resolve_popped_frame_pointer(
+                                        &self.frames,
+                                        &mut cached_frame_ptr,
+                                        &frame.slot,
+                                        frame.pointer_raw_len,
+                                    )
+                                    .to_owned();
                                     leaf_violations.push((
-                                        frame.pointer.clone(),
+                                        fptr,
                                         SchemaViolationCode::ArrayTooShort,
                                         format!(
                                             "array length {} < minItems {}",
@@ -2982,8 +3275,14 @@ impl SchemaStreamTracker {
                             if !frame.seen_keys.contains(req_key) {
                                 ok = false;
                                 if !in_any_of {
+                                    let fptr = resolve_popped_frame_pointer(
+                                        &self.frames,
+                                        &mut cached_frame_ptr,
+                                        &frame.slot,
+                                        frame.pointer_raw_len,
+                                    );
                                     let missing_ptr = child_pointer_from_slot(
-                                        &frame.pointer,
+                                        fptr,
                                         &ParentSlot::ObjectKey(req_key.as_str().into()),
                                     );
                                     leaf_violations.push((
@@ -3007,8 +3306,15 @@ impl SchemaStreamTracker {
                         if !matched_const {
                             ok = false;
                             if !in_any_of {
+                                let fptr = resolve_popped_frame_pointer(
+                                    &self.frames,
+                                    &mut cached_frame_ptr,
+                                    &frame.slot,
+                                    frame.pointer_raw_len,
+                                )
+                                .to_owned();
                                 leaf_violations.push((
-                                    frame.pointer.clone(),
+                                    fptr,
                                     SchemaViolationCode::ConstMismatch,
                                     "value does not match const".to_owned(),
                                 ));
@@ -3027,8 +3333,15 @@ impl SchemaStreamTracker {
                         if !matched_enum {
                             ok = false;
                             if !in_any_of {
+                                let fptr = resolve_popped_frame_pointer(
+                                    &self.frames,
+                                    &mut cached_frame_ptr,
+                                    &frame.slot,
+                                    frame.pointer_raw_len,
+                                )
+                                .to_owned();
                                 leaf_violations.push((
-                                    frame.pointer.clone(),
+                                    fptr,
                                     SchemaViolationCode::EnumMismatch,
                                     "value not in enum".to_owned(),
                                 ));
@@ -3071,8 +3384,15 @@ impl SchemaStreamTracker {
                 )?;
             } else if frame.from_any_of {
                 if !frame.any_of_emitted {
+                    let fptr = resolve_popped_frame_pointer(
+                        &self.frames,
+                        &mut cached_frame_ptr,
+                        &frame.slot,
+                        frame.pointer_raw_len,
+                    )
+                    .to_owned();
                     self.emit_violation(
-                        frame.pointer,
+                        fptr,
                         SchemaViolationCode::AnyOfNoMatch,
                         "value matched 0 anyOf branches".to_owned(),
                         out,
@@ -3903,7 +4223,10 @@ impl SchemaToolCallPatcher {
             number_mode: NumberMode::RawLexeme,
             retain_document_tree: true,
             allow_utf8_bom: false,
-            limits: ParserLimits::default(),
+            limits: ParserLimits {
+                max_emitted_bytes: u64::MAX,
+                ..ParserLimits::default()
+            },
             ..ParserConfig::default()
         };
         Self::new(schema, parser_cfg, SchemaTrackerConfig::default())

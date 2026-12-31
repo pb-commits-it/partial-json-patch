@@ -585,11 +585,42 @@ fn cli_long_key_amplification_enum_oversized_and_non_utf8_argv() {
         .unwrap()
         .contains("MaxEmittedEventBytesExceeded"));
 
-    // (e) `pjp validate --schema` (default 256 MiB cap) -> exit 4
+    // (e) `pjp validate --schema` uses verdict-only tracking: valid long-key doc passes cleanly
+    //     with bounded completed_pointers sample (exit 0, < 70 KiB stdout).
     let (rc_vs, out_vs, err_vs) = run_pjp(&["validate", "--schema", sc_str, f_str], b"");
-    assert_eq!(rc_vs, 4, "stderr: {}", String::from_utf8_lossy(&err_vs));
-    assert!(out_vs.is_empty());
-    assert!(String::from_utf8(err_vs)
+    assert_eq!(rc_vs, 0, "stderr: {}", String::from_utf8_lossy(&err_vs));
+    assert!(
+        out_vs.len() < 70_000,
+        "validate output must stay strictly bounded, got {} bytes",
+        out_vs.len()
+    );
+    let out_vs_str = String::from_utf8(out_vs).unwrap();
+    assert!(out_vs_str.contains("\"status\":\"ok\""));
+    assert!(out_vs_str.contains("\"completed_pointers_truncated\":true"));
+    assert!(out_vs_str.contains("\"completed_count\":10002"));
+
+    // (e1b) `pjp validate --schema --diagnostic-only` on 10,000 long-key violations still fails
+    //       closed on cumulative emitted Violation wire bytes (exit 4).
+    let bad_items_schema = tmp.write(
+        "bad_items_schema.json",
+        format!(
+            "{{\"type\":\"object\",\"properties\":{{\"{long_key}\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}}}},\"additionalProperties\":false}}"
+        )
+        .as_bytes(),
+    );
+    let (rc_vd, out_vd, err_vd) = run_pjp(
+        &[
+            "validate",
+            "--schema",
+            bad_items_schema.to_str().unwrap(),
+            "--diagnostic-only",
+            f_str,
+        ],
+        b"",
+    );
+    assert_eq!(rc_vd, 4, "stderr: {}", String::from_utf8_lossy(&err_vd));
+    assert!(out_vd.is_empty());
+    assert!(String::from_utf8(err_vd)
         .unwrap()
         .contains("MaxEmittedEventBytesExceeded"));
 
@@ -618,7 +649,8 @@ fn cli_long_key_amplification_enum_oversized_and_non_utf8_argv() {
     assert!(out_vm_str.contains("\"completed_pointers_truncated\":true"));
     assert!(out_vm_str.contains("\"completed_count\":202"));
 
-    // (f) `pjp validate --schema --jsonl` (default 256 MiB cap) -> exit 4
+    // (f) `pjp validate --schema --jsonl` passes valid long-key line with bounded output (exit 0),
+    //     while `--max-output-bytes` strictly bounds emitted verdict bytes (exit 4).
     let val_jsonl_file = tmp.write("val_amp.jsonl", format!("{from_s}\n").as_bytes());
     let (rc_vj, out_vj, err_vj) = run_pjp(
         &[
@@ -630,10 +662,34 @@ fn cli_long_key_amplification_enum_oversized_and_non_utf8_argv() {
         ],
         b"",
     );
-    assert_eq!(rc_vj, 4, "stderr: {}", String::from_utf8_lossy(&err_vj));
-    assert!(String::from_utf8(out_vj)
+    assert_eq!(rc_vj, 0, "stderr: {}", String::from_utf8_lossy(&err_vj));
+    assert!(
+        out_vj.len() < 70_000,
+        "validate --jsonl output must stay strictly bounded, got {} bytes",
+        out_vj.len()
+    );
+    let out_vj_str = String::from_utf8(out_vj).unwrap();
+    assert!(out_vj_str.contains("\"status\":\"ok\""));
+    assert!(out_vj_str.contains("\"completed_pointers_truncated\":true"));
+    assert!(out_vj_str.contains("\"completed_count\":10002"));
+
+    let (rc_vjo, out_vjo, err_vjo) = run_pjp(
+        &[
+            "validate",
+            "--schema",
+            sc_str,
+            "--jsonl",
+            "--max-output-bytes",
+            "100",
+            val_jsonl_file.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(rc_vjo, 4, "stderr: {}", String::from_utf8_lossy(&err_vjo));
+    assert!(out_vjo.is_empty());
+    assert!(String::from_utf8(err_vjo)
         .unwrap()
-        .contains("\"error_code\":\"MaxEmittedEventBytesExceeded\""));
+        .contains("MaxOutputBytesExceeded"));
 
     // 2. Oversized 1.1 MiB enum string on `pjp stream --schema` fails closed with EnumMismatch (exit 3).
     let enum_schema = tmp.write(
@@ -678,4 +734,83 @@ fn cli_long_key_amplification_enum_oversized_and_non_utf8_argv() {
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked at"));
     }
+}
+
+#[test]
+fn cli_validate_dense_7mb_array_passes_with_default_flags_and_enforces_limits() {
+    let tmp = TempDir::new("dense-7mb");
+    // 3,500,000 items of `0` -> `[0,0,...,0]` = 7,000,001 bytes (>= 7 MB).
+    let item_count: usize = 3_500_000;
+    let mut dense = Vec::with_capacity(item_count * 2 + 1);
+    dense.push(b'[');
+    for i in 0..item_count {
+        if i > 0 {
+            dense.push(b',');
+        }
+        dense.push(b'0');
+    }
+    dense.push(b']');
+    assert_eq!(dense.len(), 7_000_001);
+
+    let dense_file = tmp.write("dense_7mb.json", &dense);
+    let dense_path = dense_file.to_str().unwrap();
+    let int_arr_schema = tmp.write(
+        "int_arr_schema.json",
+        br#"{"type":"array","items":{"type":"integer","minimum":0,"maximum":10}}"#,
+    );
+    let schema_path = int_arr_schema.to_str().unwrap();
+
+    // 1. Default `pjp validate` (no schema) passes with exit 0 and bounded pointer sample.
+    let (rc_raw, out_raw, err_raw) = run_pjp(&["validate", dense_path], b"");
+    assert_eq!(rc_raw, 0, "stderr: {}", String::from_utf8_lossy(&err_raw));
+    assert!(
+        out_raw.len() < 16_384,
+        "validate output should be compact, got {} bytes",
+        out_raw.len()
+    );
+    let raw_s = String::from_utf8(out_raw).unwrap();
+    assert!(raw_s.contains("\"status\":\"ok\""));
+    assert!(raw_s.contains("\"bytes\":7000001"));
+    assert!(raw_s.contains("\"completed_count\":3500001"));
+    assert!(raw_s.contains("\"completed_pointers_truncated\":true"));
+
+    // 2. Default `pjp validate --schema` passes with exit 0 and bounded pointer sample.
+    let (rc_sch, out_sch, err_sch) =
+        run_pjp(&["validate", "--schema", schema_path, dense_path], b"");
+    assert_eq!(rc_sch, 0, "stderr: {}", String::from_utf8_lossy(&err_sch));
+    assert!(out_sch.len() < 16_384);
+    let sch_s = String::from_utf8(out_sch).unwrap();
+    assert!(sch_s.contains("\"status\":\"ok\""));
+    assert!(sch_s.contains("\"completed_count\":3500001"));
+    assert!(sch_s.contains("\"completed_pointers_truncated\":true"));
+
+    // 3. Default `pjp validate --jsonl` passes with exit 0.
+    let (rc_jl, out_jl, err_jl) = run_pjp(&["validate", "--jsonl", dense_path], b"");
+    assert_eq!(rc_jl, 0, "stderr: {}", String::from_utf8_lossy(&err_jl));
+    assert!(out_jl.len() < 16_384);
+    let jl_s = String::from_utf8(out_jl).unwrap();
+    assert!(jl_s.contains("\"line_index\":0"));
+    assert!(jl_s.contains("\"status\":\"ok\""));
+    assert!(jl_s.contains("\"completed_count\":3500001"));
+    assert!(jl_s.contains("\"completed_pointers_truncated\":true"));
+
+    // 4. `--max-input-bytes` remains strictly enforced (exit 4, zero stdout).
+    let (rc_in, out_in, err_in) = run_pjp(
+        &["validate", "--max-input-bytes", "1000000", dense_path],
+        b"",
+    );
+    assert_eq!(rc_in, 4, "stderr: {}", String::from_utf8_lossy(&err_in));
+    assert!(out_in.is_empty());
+    assert!(String::from_utf8(err_in)
+        .unwrap()
+        .contains("MaxInputBytesExceeded"));
+
+    // 5. `--max-output-bytes` remains strictly enforced (exit 4, zero stdout).
+    let (rc_out, out_out, err_out) =
+        run_pjp(&["validate", "--max-output-bytes", "100", dense_path], b"");
+    assert_eq!(rc_out, 4, "stderr: {}", String::from_utf8_lossy(&err_out));
+    assert!(out_out.is_empty());
+    assert!(String::from_utf8(err_out)
+        .unwrap()
+        .contains("MaxOutputBytesExceeded"));
 }

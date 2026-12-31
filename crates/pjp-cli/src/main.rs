@@ -92,7 +92,7 @@ pub(crate) fn print_usage() {
          --max-tx-cloned-bytes N   max cumulative copy-cloned bytes per apply transaction\n  \
          --max-tx-cloned-nodes N   max cumulative copy-cloned nodes per apply transaction\n  \
          --max-tx-traversal-nodes N max cumulative measured subtree nodes per apply transaction\n  \
-         --max-output-bytes N      max cumulative diff output bytes (default 268435456)\n  \
+         --max-output-bytes N      max cumulative diff/validate output bytes (default 268435456)\n  \
          --max-emitted-bytes N     max cumulative stream/schema emitted bytes (default 268435456)\n\n\
          Replay cost note:\n  \
          Persistent replay avoids whole-document clones per batch, but still parses\n  \
@@ -608,6 +608,9 @@ fn cmd_stream(args: &[String]) -> u8 {
             max_emitted_event_bytes: cfg.limits.max_emitted_bytes,
             ..SchemaTrackerConfig::default()
         };
+        // Internal StreamEvents are consumed solely by the schema tracker and never written to stdout;
+        // enforce `--max-emitted-bytes` strictly on the emitted SchemaEvents instead.
+        cfg.limits.max_emitted_bytes = u64::MAX;
         Some(SchemaStreamTracker::new(spec, tracker_cfg))
     } else {
         None

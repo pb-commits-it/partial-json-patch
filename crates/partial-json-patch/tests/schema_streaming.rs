@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use partial_json_patch::{
     DuplicateKeyPolicy, JsonNumber, JsonValue, NumberMode, OutputMode, ParentSlot, ParserConfig,
-    ParserLimits, RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaLimits, SchemaSpec,
-    SchemaStreamTracker, SchemaToolCallError, SchemaToolCallPatcher, SchemaTrackerConfig,
-    SchemaValidationMode, SchemaViolationCode, StreamEvent, StringEmitMode, ValueKind,
+    ParserLimits, RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaEventMode,
+    SchemaLimits, SchemaSpec, SchemaStreamTracker, SchemaToolCallError, SchemaToolCallPatcher,
+    SchemaTrackerConfig, SchemaValidationMode, SchemaViolationCode, StreamEvent, StringEmitMode,
+    ValueKind,
 };
 
 fn workspace_root() -> PathBuf {
@@ -465,4 +466,93 @@ fn aggregate_retained_value_and_in_flight_memory_budgets() {
             ..
         })
     ));
+}
+
+#[test]
+fn violations_only_mode_preserves_verdicts_and_bounded_pointers_without_charging_field_events() {
+    let schema = SchemaSpec::from_json_bytes(
+        br#"{"type":"array","items":{"type":"integer","minimum":0}}"#,
+        SchemaLimits::default(),
+    )
+    .unwrap();
+
+    // 5,000 items under a tight 1024-byte max_emitted_event_bytes cap:
+    // ViolationsOnly builds zero per-field events and charges 0 bytes on valid input.
+    let mut payload = String::with_capacity(10_002);
+    payload.push('[');
+    for i in 0..5_000 {
+        if i > 0 {
+            payload.push(',');
+        }
+        payload.push('0');
+    }
+    payload.push(']');
+
+    let parser_cfg = ParserConfig {
+        output_mode: OutputMode::EventsOnly,
+        string_emit_mode: StringEmitMode::EveryChunk,
+        duplicate_keys: DuplicateKeyPolicy::RejectDuplicate,
+        number_mode: NumberMode::RawLexeme,
+        retain_document_tree: false,
+        allow_utf8_bom: false,
+        limits: ParserLimits {
+            max_emitted_bytes: u64::MAX,
+            ..ParserLimits::default()
+        },
+        ..ParserConfig::default()
+    };
+    let tracker_cfg = SchemaTrackerConfig {
+        validation_mode: SchemaValidationMode::StrictFailClosed,
+        event_mode: SchemaEventMode::ViolationsOnly,
+        retain_completed_values: false,
+        max_emitted_event_bytes: 1_024,
+        ..SchemaTrackerConfig::default()
+    };
+    let mut patcher =
+        SchemaToolCallPatcher::new(schema.clone(), parser_cfg.clone(), tracker_cfg).unwrap();
+    for chunk in payload.as_bytes().chunks(512) {
+        let out = patcher.push(chunk).unwrap();
+        assert!(out.schema_events.is_empty());
+    }
+    let done = patcher.finish().unwrap();
+    assert!(done.schema_events.is_empty());
+    assert_eq!(patcher.tracker().emitted_event_bytes(), 0);
+    let state = patcher.in_flight_state();
+    assert_eq!(state.completed_count, 5_001);
+    assert!(state.completed_pointers_truncated);
+    assert_eq!(state.completed_pointers.len(), 1_024);
+    assert!(state.root_completed && !state.root_failed);
+
+    // Invalid item still fails closed with exact pointer and violation code.
+    let mut bad_strict =
+        SchemaToolCallPatcher::new(schema.clone(), parser_cfg.clone(), tracker_cfg).unwrap();
+    let err = bad_strict.push(b"[0,1,-5]").unwrap_err();
+    assert!(matches!(
+        err,
+        SchemaToolCallError::Schema(SchemaError::StrictViolation {
+            violation: partial_json_patch::SchemaViolation {
+                ref pointer,
+                code: SchemaViolationCode::NumberBelowMinimum,
+                ..
+            },
+            ..
+        }) if pointer == "/2"
+    ));
+
+    // DiagnosticCollect still emits Violation events and enforces max_emitted_event_bytes on them.
+    let diag_cfg = SchemaTrackerConfig {
+        validation_mode: SchemaValidationMode::DiagnosticCollect,
+        event_mode: SchemaEventMode::ViolationsOnly,
+        retain_completed_values: false,
+        max_emitted_event_bytes: 512,
+        ..SchemaTrackerConfig::default()
+    };
+    let mut diag = SchemaToolCallPatcher::new(schema, parser_cfg, diag_cfg).unwrap();
+    let diag_err = diag
+        .push(b"[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]")
+        .unwrap_err();
+    assert_eq!(
+        diag_err,
+        SchemaToolCallError::Schema(SchemaError::MaxEmittedEventBytesExceeded)
+    );
 }

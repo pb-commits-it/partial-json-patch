@@ -56,10 +56,10 @@ pub use rfc_patch::{
 };
 pub use schema::{
     complete_provisional_with_schema, CompletionReport, InFlightState, LiveFrameState, NodeId,
-    RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaFinishOutput, SchemaLimits,
-    SchemaNode, SchemaPushOutput, SchemaSpec, SchemaStreamTracker, SchemaToolCallError,
-    SchemaToolCallPatcher, SchemaTrackerConfig, SchemaValidationMode, SchemaViolation,
-    SchemaViolationCode, ANY_NODE_ID, DEFAULT_MAX_COMPLETED_POINTERS,
+    RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaEventMode, SchemaFinishOutput,
+    SchemaLimits, SchemaNode, SchemaPushOutput, SchemaSpec, SchemaStreamTracker,
+    SchemaToolCallError, SchemaToolCallPatcher, SchemaTrackerConfig, SchemaValidationMode,
+    SchemaViolation, SchemaViolationCode, ANY_NODE_ID, DEFAULT_MAX_COMPLETED_POINTERS,
     DEFAULT_MAX_COMPLETED_POINTER_BYTES, DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
 };
 pub use sse::{

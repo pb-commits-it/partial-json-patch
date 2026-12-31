@@ -915,6 +915,7 @@ export class SchemaSpec {
 // ---------------------------------------------------------------------------
 
 export type SchemaValidationMode = "strict-fail-closed" | "diagnostic-collect";
+export type SchemaEventMode = "all-events" | "violations-only";
 export type RetainedValueOverflowPolicy = "omit-value" | "fail-closed";
 
 export const DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES = 268_435_456;
@@ -923,6 +924,8 @@ export const DEFAULT_MAX_COMPLETED_POINTER_BYTES = 65_536;
 
 export interface SchemaTrackerConfig {
   validationMode?: SchemaValidationMode | undefined;
+  /** Whether to emit all per-field schema events or only violations (default `"all-events"`). */
+  eventMode?: SchemaEventMode | undefined;
   retainCompletedValues?: boolean | undefined;
   maxTrackedValueBytes?: number | undefined;
   maxTotalRetainedValueBytes?: number | undefined;
@@ -938,6 +941,7 @@ export interface SchemaTrackerConfig {
 
 interface ResolvedSchemaTrackerConfig {
   readonly validationMode: SchemaValidationMode;
+  readonly eventMode: SchemaEventMode;
   readonly retainCompletedValues: boolean;
   readonly maxTrackedValueBytes: number;
   readonly maxTotalRetainedValueBytes: number;
@@ -950,6 +954,7 @@ interface ResolvedSchemaTrackerConfig {
 
 export const DEFAULT_SCHEMA_TRACKER_CONFIG: Readonly<ResolvedSchemaTrackerConfig> = Object.freeze({
   validationMode: "strict-fail-closed",
+  eventMode: "all-events",
   retainCompletedValues: true,
   maxTrackedValueBytes: 1_048_576,
   maxTotalRetainedValueBytes: 16_777_216,
@@ -963,6 +968,7 @@ export const DEFAULT_SCHEMA_TRACKER_CONFIG: Readonly<ResolvedSchemaTrackerConfig
 function resolveTrackerConfig(cfg?: SchemaTrackerConfig): ResolvedSchemaTrackerConfig {
   return {
     validationMode: cfg?.validationMode ?? DEFAULT_SCHEMA_TRACKER_CONFIG.validationMode,
+    eventMode: cfg?.eventMode ?? DEFAULT_SCHEMA_TRACKER_CONFIG.eventMode,
     retainCompletedValues:
       cfg?.retainCompletedValues ?? DEFAULT_SCHEMA_TRACKER_CONFIG.retainCompletedValues,
     maxTrackedValueBytes:
@@ -1120,6 +1126,40 @@ function utf8ByteLength(str: string): number {
   return bytes;
 }
 
+function slotRawPointerUtf8Len(slot: ParentSlot): number {
+  switch (slot.kind) {
+    case "root":
+      return 0;
+    case "index": {
+      const idx = slot.index;
+      if (idx < 10) return 2;
+      if (idx < 100) return 3;
+      if (idx < 1000) return 4;
+      return 1 + String(idx).length;
+    }
+    case "key": {
+      const k = slot.key;
+      let len = 1; // leading '/'
+      for (let i = 0; i < k.length; ) {
+        const cp = k.codePointAt(i)!;
+        if (cp === 0x7e || cp === 0x2f) {
+          len += 2;
+        } else if (cp <= 0x7f) {
+          len += 1;
+        } else if (cp <= 0x7ff) {
+          len += 2;
+        } else if (cp <= 0xffff) {
+          len += 3;
+        } else {
+          len += 4;
+        }
+        i += cp > 0xffff ? 2 : 1;
+      }
+      return len;
+    }
+  }
+}
+
 function slotEscapedPointerUtf8Len(slot: ParentSlot): number {
   switch (slot.kind) {
     case "root":
@@ -1168,7 +1208,8 @@ function slotEscapedPointerUtf8Len(slot: ParentSlot): number {
 
 interface TrackerFrame {
   readonly id: number;
-  readonly pointer: string;
+  readonly pointer: string | null;
+  readonly pointerRawLen: number;
   readonly pointerEscapedLen: number;
   readonly slot: ParentSlot;
   readonly kind: ValueKind;
@@ -1205,6 +1246,23 @@ function childPointerFromSlot(parentPtr: string, slot: ParentSlot): string {
     case "index":
       return `${parentPtr}/${slot.index}`;
   }
+}
+
+function materializeFramePointer(frames: readonly TrackerFrame[], idx: number): string {
+  const existing = frames[idx]!.pointer;
+  if (existing !== null) return existing;
+  let ptr = "";
+  for (let i = 0; i <= idx; i += 1) {
+    ptr = childPointerFromSlot(ptr, frames[i]!.slot);
+  }
+  return ptr;
+}
+
+function materializeChildPointer(frames: readonly TrackerFrame[], slot: ParentSlot): string {
+  if (frames.length === 0) return childPointerFromSlot("", slot);
+  const top = frames[frames.length - 1]!;
+  if (top.pointer !== null) return childPointerFromSlot(top.pointer, slot);
+  return childPointerFromSlot(materializeFramePointer(frames, frames.length - 1), slot);
 }
 
 function actualValueType(val: JsonValue): string {
@@ -1366,7 +1424,10 @@ export class SchemaStreamTracker {
 
   inFlightState(activePointer: string | null): InFlightState {
     const top = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
-    const partialStringPointer = top !== undefined && top.kind === "string" ? top.pointer : null;
+    const partialStringPointer =
+      top !== undefined && top.kind === "string"
+        ? materializeFramePointer(this.frames, this.frames.length - 1)
+        : null;
     const sorted = this.completedPointersList.slice().sort(compareUnicodeCodePoints);
     const deduped: string[] = [];
     for (let i = 0; i < sorted.length; i += 1) {
@@ -1419,6 +1480,18 @@ export class SchemaStreamTracker {
     this.fused = false;
   }
 
+  private framePointer(idx: number): string {
+    return materializeFramePointer(this.frames, idx);
+  }
+
+  private childPointerAtTop(slot: ParentSlot): string {
+    return materializeChildPointer(this.frames, slot);
+  }
+
+  private childPointerAtFrame(frameIdx: number, slot: ParentSlot): string {
+    return childPointerFromSlot(materializeFramePointer(this.frames, frameIdx), slot);
+  }
+
   private chargeEventBytes(delta: number): void {
     const next = this.emittedEventBytesVal + delta;
     if (next > this.cfg.maxEmittedEventBytes || !Number.isSafeInteger(next)) {
@@ -1442,6 +1515,23 @@ export class SchemaStreamTracker {
       return;
     }
     this.completedPointersBytes += ptrBytes;
+    this.completedPointersList.push(pointer);
+  }
+
+  private recordCompletedChildPointerLazy(slot: ParentSlot, rawLen: number): void {
+    this.completedCountVal += 1;
+    if (this.completedPointersTruncated) {
+      return;
+    }
+    if (
+      this.completedPointersList.length >= this.cfg.maxCompletedPointers ||
+      this.completedPointersBytes + rawLen > this.cfg.maxCompletedPointerBytes
+    ) {
+      this.completedPointersTruncated = true;
+      return;
+    }
+    const pointer = materializeChildPointer(this.frames, slot);
+    this.completedPointersBytes += rawLen;
     this.completedPointersList.push(pointer);
   }
 
@@ -1486,7 +1576,12 @@ export class SchemaStreamTracker {
       if (!outer.anyOfEmitted) {
         outer.anyOfEmitted = true;
         outer.failed = true;
-        this.emitViolation(outer.pointer, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
+        this.emitViolation(
+          this.framePointer(outerIdx),
+          "AnyOfNoMatch",
+          "value matched 0 anyOf branches",
+          out,
+        );
       }
       for (let i = outerIdx; i < this.frames.length; i += 1) {
         const f = this.frames[i]!;
@@ -1543,7 +1638,7 @@ export class SchemaStreamTracker {
           parent.activeNodes.clear();
           parent.failed = true;
           if (currParentIdx === 0 || !this.hasAnyOfAtOrAbove(currParentIdx - 1)) {
-            this.reportAnyOfEmptied(parent.pointer, out);
+            this.reportAnyOfEmptied(this.framePointer(currParentIdx), out);
             if (currParentIdx > 0) {
               this.frames[currParentIdx - 1]!.failed = true;
             }
@@ -1574,6 +1669,9 @@ export class SchemaStreamTracker {
   }
 
   private maybeEmitRequiredFieldsReady(frameIdx: number, out: SchemaEvent[]): void {
+    if (this.cfg.eventMode === "violations-only") {
+      return;
+    }
     const frame = this.frames[frameIdx]!;
     if (frame.kind !== "object" || frame.failed || frame.requiredReadyEmitted) {
       return;
@@ -1601,7 +1699,7 @@ export class SchemaStreamTracker {
     frame.requiredReadyEmitted = true;
     out.push({
       kind: "required_fields_ready",
-      pointer: frame.pointer,
+      pointer: this.framePointer(frameIdx),
       satisfied,
     });
   }
@@ -1637,7 +1735,7 @@ export class SchemaStreamTracker {
       if (!parent.seenKeys.add(slot.key)) {
         parent.failed = true;
         parent.duplicateKeySeen = true;
-        const childPtr = childPointerFromSlot(parent.pointer, slot);
+        const childPtr = this.childPointerAtFrame(parentIdx, slot);
         this.emitViolation(childPtr, "DuplicateKey", "duplicate object key", out);
       }
     } else if (slot.kind === "index") {
@@ -1703,7 +1801,7 @@ export class SchemaStreamTracker {
             out,
           );
         } else {
-          this.reportAnyOfEmptied(parent.pointer, out);
+          this.reportAnyOfEmptied(this.framePointer(parentIdx), out);
           if (parentIdx > 0) {
             this.frames[parentIdx - 1]!.failed = true;
           }
@@ -1718,12 +1816,12 @@ export class SchemaStreamTracker {
 
       parent.failed = true;
       if (unknownPropHit) {
-        const childPtr = childPointerFromSlot(parent.pointer, slot);
+        const childPtr = this.childPointerAtFrame(parentIdx, slot);
         this.emitViolation(childPtr, "UnknownProperty", "additional property not allowed", out);
       } else if (arrayTooLongHit !== null && !parent.arrayTooLongEmitted) {
         parent.arrayTooLongEmitted = true;
         this.emitViolation(
-          parent.pointer,
+          this.framePointer(parentIdx),
           "ArrayTooLong",
           `array length ${arrayTooLongHit.actual} > maxItems ${arrayTooLongHit.max}`,
           out,
@@ -1823,14 +1921,18 @@ export class SchemaStreamTracker {
     out: SchemaEvent[],
   ): void {
     const parentFrame = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
+    const parentRawLen = parentFrame !== undefined ? parentFrame.pointerRawLen : 0;
     const parentEscLen = parentFrame !== undefined ? parentFrame.pointerEscapedLen : 0;
+    const pointerRawLen = parentRawLen + slotRawPointerUtf8Len(slot);
     const pointerEscapedLen = parentEscLen + slotEscapedPointerUtf8Len(slot);
-    this.chargeEventBytes(53 + pointerEscapedLen + kind.length);
 
-    const parentPtr = parentFrame !== undefined ? parentFrame.pointer : "";
-    const pointer = childPointerFromSlot(parentPtr, slot);
-
-    out.push({ kind: "field_started", pointer, valueKind: kind });
+    const emitAll = this.cfg.eventMode === "all-events";
+    let pointer: string | null = null;
+    if (emitAll) {
+      this.chargeEventBytes(53 + pointerEscapedLen + kind.length);
+      pointer = this.childPointerAtTop(slot);
+      out.push({ kind: "field_started", pointer, valueKind: kind });
+    }
 
     const { active: initialActive, fromAnyOf, parentChildMap, parentAlreadyFailed } =
       this.enterChildFromParent(slot, out);
@@ -1860,20 +1962,22 @@ export class SchemaStreamTracker {
         anyOfEmitted = true;
       } else if (fromAnyOf) {
         anyOfEmitted = true;
-        this.emitViolation(pointer, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
+        const ptr = pointer ?? this.childPointerAtTop(slot);
+        this.emitViolation(ptr, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
         if (this.frames.length > 0) {
           this.frames[this.frames.length - 1]!.failed = true;
         }
       } else {
         const onlyId = initialActive.values().next().value as NodeId;
         const node = this.spec.node(onlyId);
+        const ptr = pointer ?? this.childPointerAtTop(slot);
         if (node.kind === "const") {
-          this.emitViolation(pointer, "ConstMismatch", "value does not match const", out);
+          this.emitViolation(ptr, "ConstMismatch", "value does not match const", out);
         } else if (node.kind === "enum") {
-          this.emitViolation(pointer, "EnumMismatch", "value not in enum", out);
+          this.emitViolation(ptr, "EnumMismatch", "value not in enum", out);
         } else {
           this.emitViolation(
-            pointer,
+            ptr,
             "TypeMismatch",
             `expected ${expectedTypeName(node)}, got ${kind}`,
             out,
@@ -1962,8 +2066,9 @@ export class SchemaStreamTracker {
           this.dropBuilderAndAncestors(this.frames.length - 1);
         }
         if (this.cfg.retainedValueOverflow === "fail-closed") {
+          const ptr = pointer ?? this.childPointerAtTop(slot);
           this.emitViolation(
-            pointer,
+            ptr,
             "RetainedValueBudgetExceeded",
             "aggregate retained value budget exceeded",
             out,
@@ -1975,6 +2080,7 @@ export class SchemaStreamTracker {
     this.frames.push({
       id,
       pointer,
+      pointerRawLen,
       pointerEscapedLen,
       slot,
       kind,
@@ -2003,9 +2109,12 @@ export class SchemaStreamTracker {
     const frameIdx = this.frames.length - 1;
     const frame = this.frames[frameIdx]!;
 
-    const deltaEsc = jsonEscapedContentUtf8Len(delta);
-    this.chargeEventBytes(53 + frame.pointerEscapedLen + deltaEsc);
-    out.push({ kind: "field_string_delta", pointer: frame.pointer, delta });
+    const emitAll = this.cfg.eventMode === "all-events";
+    const deltaEsc = emitAll || frame.builder !== null ? jsonEscapedContentUtf8Len(delta) : 0;
+    if (emitAll) {
+      this.chargeEventBytes(53 + frame.pointerEscapedLen + deltaEsc);
+      out.push({ kind: "field_string_delta", pointer: this.framePointer(frameIdx), delta });
+    }
 
     if (frame.exactStringMatcher !== null) {
       frame.exactStringMatcher.pushStr(delta);
@@ -2023,7 +2132,7 @@ export class SchemaStreamTracker {
         this.dropBuilderAndAncestors(frameIdx);
         if (this.cfg.retainedValueOverflow === "fail-closed") {
           this.emitViolation(
-            frame.pointer,
+            this.framePointer(frameIdx),
             "RetainedValueBudgetExceeded",
             "aggregate retained value budget exceeded",
             out,
@@ -2063,7 +2172,7 @@ export class SchemaStreamTracker {
             out,
           );
         } else {
-          this.reportAnyOfEmptied(frame.pointer, out);
+          this.reportAnyOfEmptied(this.framePointer(frameIdx), out);
           if (frameIdx > 0) {
             this.frames[frameIdx - 1]!.failed = true;
           }
@@ -2072,7 +2181,7 @@ export class SchemaStreamTracker {
         if (!frame.stringTooLongEmitted) {
           frame.stringTooLongEmitted = true;
           this.emitViolation(
-            frame.pointer,
+            this.framePointer(frameIdx),
             "StringTooLong",
             `string length ${curChars} > maxLength ${maxLenBreached ?? 0}`,
             out,
@@ -2097,8 +2206,54 @@ export class SchemaStreamTracker {
   }
 
   private handleScalarComplete(slot: ParentSlot, value: JsonValue, out: SchemaEvent[]): void {
+    const emitAll = this.cfg.eventMode === "all-events";
+
+    if (
+      !emitAll &&
+      !this.cfg.retainCompletedValues &&
+      slot.kind === "index" &&
+      this.frames.length > 0
+    ) {
+      const parentIdx = this.frames.length - 1;
+      const parent = this.frames[parentIdx]!;
+      if (
+        parent.activeNodes.size === 1 &&
+        parent.exactActive.size === 0 &&
+        !this.hasAnyOfAtOrAbove(parentIdx)
+      ) {
+        const parentNid = parent.activeNodes.values().next().value as NodeId;
+        const pnode = this.spec.node(parentNid);
+        let childRoot: NodeId | null = null;
+        if (pnode.kind === "any") {
+          childRoot = ANY_NODE_ID;
+        } else if (
+          pnode.kind === "array" &&
+          (pnode.maxItems === undefined || parent.itemCount + 1 <= pnode.maxItems)
+        ) {
+          childRoot = pnode.items ?? ANY_NODE_ID;
+        }
+        if (childRoot !== null) {
+          const exp = this.spec.expanded(childRoot);
+          if (exp.length === 1 && !this.spec.isAnyOf(childRoot)) {
+            const childNid = exp[0]!;
+            parent.itemCount += 1;
+            const ptrRawLen = parent.pointerRawLen + slotRawPointerUtf8Len(slot);
+            this.recordCompletedChildPointerLazy(slot, ptrRawLen);
+            const err = evaluateScalarAgainstNode(value, this.spec.node(childNid));
+            if (err !== null) {
+              this.emitViolation(this.childPointerAtTop(slot), err.code, err.detail, out);
+              parent.failed = true;
+            }
+            return;
+          }
+        }
+      }
+    }
+
     const parentFrame = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
+    const parentRawLen = parentFrame !== undefined ? parentFrame.pointerRawLen : 0;
     const parentEscLen = parentFrame !== undefined ? parentFrame.pointerEscapedLen : 0;
+    const ptrRawLen = parentRawLen + slotRawPointerUtf8Len(slot);
     const ptrEscLen = parentEscLen + slotEscapedPointerUtf8Len(slot);
 
     const { active: initialActive, fromAnyOf, parentChildMap, parentAlreadyFailed } =
@@ -2125,35 +2280,55 @@ export class SchemaStreamTracker {
       }
     }
 
-    const valBytes = canonicalUtf8ByteLength(value);
-    const willRetainEmitted =
-      this.cfg.retainCompletedValues &&
-      valBytes <= this.cfg.maxTrackedValueBytes &&
-      this.totalRetainedBytesVal + valBytes <= this.cfg.maxTotalRetainedValueBytes;
-    const completedWire = willRetainEmitted ? 48 + ptrEscLen + valBytes : 60 + ptrEscLen;
-    this.chargeEventBytes(completedWire);
+    const valBytes = this.cfg.retainCompletedValues ? canonicalUtf8ByteLength(value) : 0;
+    let pointer: string | null = null;
 
-    const parentPtr = this.frames.length > 0 ? this.frames[this.frames.length - 1]!.pointer : "";
-    const pointer = childPointerFromSlot(parentPtr, slot);
+    if (emitAll) {
+      const willRetainEmitted =
+        this.cfg.retainCompletedValues &&
+        valBytes <= this.cfg.maxTrackedValueBytes &&
+        this.totalRetainedBytesVal + valBytes <= this.cfg.maxTotalRetainedValueBytes;
+      const completedWire = willRetainEmitted ? 48 + ptrEscLen + valBytes : 60 + ptrEscLen;
+      this.chargeEventBytes(completedWire);
 
-    if (this.frames.length > 0) {
-      this.attachCompletedToParent(
-        this.frames.length - 1,
-        slot,
-        value,
-        valBytes,
+      pointer = this.childPointerAtTop(slot);
+      if (this.cfg.retainCompletedValues && this.frames.length > 0) {
+        this.attachCompletedToParent(
+          this.frames.length - 1,
+          slot,
+          value,
+          valBytes,
+          pointer,
+          out,
+        );
+      }
+      const emitted = this.cfg.retainCompletedValues
+        ? this.emitCompletedValue(cloneJsonValue(value), valBytes, pointer, out)
+        : { hasValue: false, value: undefined };
+      out.push({
+        kind: "field_completed",
         pointer,
-        out,
-      );
+        value: emitted.value,
+        hasValue: emitted.hasValue,
+      });
+      this.recordCompletedPointer(pointer);
+    } else if (this.cfg.retainCompletedValues) {
+      pointer = this.childPointerAtTop(slot);
+      if (this.frames.length > 0) {
+        this.attachCompletedToParent(
+          this.frames.length - 1,
+          slot,
+          value,
+          valBytes,
+          pointer,
+          out,
+        );
+      }
+      this.emitCompletedValue(cloneJsonValue(value), valBytes, pointer, out);
+      this.recordCompletedPointer(pointer);
+    } else {
+      this.recordCompletedChildPointerLazy(slot, ptrRawLen);
     }
-    const emitted = this.emitCompletedValue(cloneJsonValue(value), valBytes, pointer, out);
-    out.push({
-      kind: "field_completed",
-      pointer,
-      value: emitted.value,
-      hasValue: emitted.hasValue,
-    });
-    this.recordCompletedPointer(pointer);
 
     if (parentAlreadyFailed || initialActive.size === 0) {
       if (this.frames.length === 0) {
@@ -2194,12 +2369,14 @@ export class SchemaStreamTracker {
           out,
         );
       } else if (fromAnyOf) {
-        this.emitViolation(pointer, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
+        const ptr = pointer ?? this.childPointerAtTop(slot);
+        this.emitViolation(ptr, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
         if (this.frames.length > 0) {
           this.frames[this.frames.length - 1]!.failed = true;
         }
       } else if (firstErr !== null) {
-        this.emitViolation(pointer, firstErr.code, firstErr.detail, out);
+        const ptr = pointer ?? this.childPointerAtTop(slot);
+        this.emitViolation(ptr, firstErr.code, firstErr.detail, out);
         if (this.frames.length > 0) {
           this.frames[this.frames.length - 1]!.failed = true;
         }
@@ -2214,6 +2391,15 @@ export class SchemaStreamTracker {
   private handleValueEnd(_id: number, out: SchemaEvent[]): void {
     const frame = this.frames.pop();
     if (frame === undefined) return;
+
+    const emitAll = this.cfg.eventMode === "all-events";
+    let cachedFramePtr = frame.pointer;
+    const getFramePtr = (): string => {
+      if (cachedFramePtr === null) {
+        cachedFramePtr = materializeChildPointer(this.frames, frame.slot);
+      }
+      return cachedFramePtr;
+    };
 
     let builtVal: { val: JsonValue; bytes: number } | null = null;
     if (frame.builder !== null) {
@@ -2236,31 +2422,38 @@ export class SchemaStreamTracker {
           frame.slot,
           builtVal.val,
           builtVal.bytes,
-          frame.pointer,
+          getFramePtr(),
           out,
         );
-      } else {
+      } else if (this.cfg.retainCompletedValues) {
         this.dropBuilderAndAncestors(parentIdx);
       }
     }
 
     const emitted =
       builtVal !== null
-        ? this.emitCompletedValue(builtVal.val, builtVal.bytes, frame.pointer, out)
+        ? this.emitCompletedValue(builtVal.val, builtVal.bytes, getFramePtr(), out)
         : { hasValue: false, value: undefined };
 
-    const completedWire = emitted.hasValue
-      ? 48 + frame.pointerEscapedLen + canonicalUtf8ByteLength(emitted.value!)
-      : 60 + frame.pointerEscapedLen;
-    this.chargeEventBytes(completedWire);
+    if (emitAll) {
+      const completedWire = emitted.hasValue
+        ? 48 + frame.pointerEscapedLen + canonicalUtf8ByteLength(emitted.value!)
+        : 60 + frame.pointerEscapedLen;
+      this.chargeEventBytes(completedWire);
 
-    out.push({
-      kind: "field_completed",
-      pointer: frame.pointer,
-      value: emitted.value,
-      hasValue: emitted.hasValue,
-    });
-    this.recordCompletedPointer(frame.pointer);
+      const fptr = getFramePtr();
+      out.push({
+        kind: "field_completed",
+        pointer: fptr,
+        value: emitted.value,
+        hasValue: emitted.hasValue,
+      });
+      this.recordCompletedPointer(fptr);
+    } else if (cachedFramePtr !== null) {
+      this.recordCompletedPointer(cachedFramePtr);
+    } else {
+      this.recordCompletedChildPointerLazy(frame.slot, frame.pointerRawLen);
+    }
 
     // Finalize retention-independent exact-value matches and propagate to parent.
     const survivingExact = new Set<ExactId>();
@@ -2324,7 +2517,7 @@ export class SchemaStreamTracker {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
-                ptr: frame.pointer,
+                ptr: getFramePtr(),
                 code: "StringTooShort",
                 detail: `string length ${frame.charLen} < minLength ${node.minLength}`,
               });
@@ -2340,7 +2533,7 @@ export class SchemaStreamTracker {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
-                ptr: frame.pointer,
+                ptr: getFramePtr(),
                 code: "EnumMismatch",
                 detail: "value not in enum",
               });
@@ -2351,7 +2544,7 @@ export class SchemaStreamTracker {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
-                ptr: frame.pointer,
+                ptr: getFramePtr(),
                 code: "ArrayTooShort",
                 detail: `array length ${frame.itemCount} < minItems ${node.minItems}`,
               });
@@ -2371,7 +2564,7 @@ export class SchemaStreamTracker {
               ok = false;
               if (!inAnyOf) {
                 leafViolations.push({
-                  ptr: childPointerFromSlot(frame.pointer, { kind: "key", key: rk }),
+                  ptr: childPointerFromSlot(getFramePtr(), { kind: "key", key: rk }),
                   code: "MissingRequiredField",
                   detail: "missing required property",
                 });
@@ -2386,7 +2579,7 @@ export class SchemaStreamTracker {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
-                ptr: frame.pointer,
+                ptr: getFramePtr(),
                 code: "ConstMismatch",
                 detail: "value does not match const",
               });
@@ -2400,7 +2593,7 @@ export class SchemaStreamTracker {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
-                ptr: frame.pointer,
+                ptr: getFramePtr(),
                 code: "EnumMismatch",
                 detail: "value not in enum",
               });
@@ -2437,7 +2630,7 @@ export class SchemaStreamTracker {
         );
       } else if (frame.fromAnyOf) {
         if (!frame.anyOfEmitted) {
-          this.emitViolation(frame.pointer, "AnyOfNoMatch", "value matched 0 anyOf branches", out);
+          this.emitViolation(getFramePtr(), "AnyOfNoMatch", "value matched 0 anyOf branches", out);
         }
         if (this.frames.length > 0) {
           this.frames[this.frames.length - 1]!.failed = true;
@@ -3067,6 +3260,7 @@ export class SchemaToolCallPatcher {
         duplicateKeyPolicy: "reject-duplicate",
         numberMode: "raw-lexeme",
         retainDocumentTree: true,
+        limits: { maxEmittedBytes: Number.MAX_SAFE_INTEGER },
       },
     );
     if (resolved.duplicateKeyPolicy !== "reject-duplicate") {

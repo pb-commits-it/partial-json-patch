@@ -1476,6 +1476,7 @@ export {
   type RetainedValueOverflowPolicy,
   type SchemaErrorCode,
   type SchemaEvent,
+  type SchemaEventMode,
   type SchemaFinishOutput,
   type SchemaLimits,
   type SchemaNode,

@@ -365,4 +365,65 @@ describe("Schema-guided streaming tool-call validation & in-flight-aware default
       `expected bounded linear time (<1000ms) for 300 x 17k-char sibling keys, took ${wideElapsedMs.toFixed(1)}ms`,
     );
   });
+
+  it("supports violations-only eventMode without charging discarded per-field events while bounding violations", () => {
+    const spec = SchemaSpec.fromJsonBytes(
+      '{"type":"array","items":{"type":"integer","minimum":0}}',
+    );
+    const items = new Array<string>(5_000).fill("0");
+    const payload = `[${items.join(",")}]`;
+    const parserCfg = {
+      outputMode: "events-only" as const,
+      stringEmitMode: { kind: "every-chunk" as const },
+      duplicateKeyPolicy: "reject-duplicate" as const,
+      numberMode: "raw-lexeme" as const,
+      retainDocumentTree: false,
+      limits: { maxEmittedBytes: Number.MAX_SAFE_INTEGER },
+    };
+
+    const okPatcher = new SchemaToolCallPatcher(spec, parserCfg, {
+      validationMode: "strict-fail-closed",
+      eventMode: "violations-only",
+      retainCompletedValues: false,
+      maxEmittedEventBytes: 1_024,
+    });
+    for (let pos = 0; pos < payload.length; pos += 512) {
+      const out = okPatcher.pushText(payload.slice(pos, pos + 512));
+      assert.equal(out.schemaEvents.length, 0);
+    }
+    const done = okPatcher.finish();
+    assert.equal(done.schemaEvents.length, 0);
+    assert.equal(okPatcher.tracker.emittedEventBytes, 0);
+    const st = okPatcher.inFlightState();
+    assert.equal(st.completedCount, 5_001);
+    assert.equal(st.completedPointersTruncated, true);
+    assert.equal(st.completedPointers.length, 1_024);
+    assert.equal(st.rootCompleted, true);
+    assert.equal(st.rootFailed, false);
+
+    const strictBad = new SchemaToolCallPatcher(spec, parserCfg, {
+      validationMode: "strict-fail-closed",
+      eventMode: "violations-only",
+      retainCompletedValues: false,
+      maxEmittedEventBytes: 1_024,
+    });
+    assert.throws(
+      () => strictBad.pushText("[0,1,-5]"),
+      (err: unknown) =>
+        err instanceof SchemaError &&
+        err.code === "NumberBelowMinimum" &&
+        err.violation?.pointer === "/2",
+    );
+
+    const diagBad = new SchemaToolCallPatcher(spec, parserCfg, {
+      validationMode: "diagnostic-collect",
+      eventMode: "violations-only",
+      retainCompletedValues: false,
+      maxEmittedEventBytes: 512,
+    });
+    assert.throws(
+      () => diagBad.pushText("[-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1]"),
+      (err: unknown) => err instanceof SchemaError && err.code === "MaxEmittedEventBytesExceeded",
+    );
+  });
 });
