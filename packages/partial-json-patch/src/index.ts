@@ -1140,6 +1140,14 @@ export class PartialJsonPatcher {
       }
 
       if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (this.lineTracker.bytesConsumed() + 1 > this.cfg.limits.maxTotalInputBytes) {
+          this.fuseAndThrow(
+            "MaxInputBytesExceeded",
+            this.lineTracker.current(),
+            opsOut,
+            eventsOut,
+          );
+        }
         this.pendingUtf16High = { unit, coords: this.lineTracker.current() };
         continue;
       }

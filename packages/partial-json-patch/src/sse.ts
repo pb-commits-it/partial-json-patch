@@ -800,6 +800,9 @@ export class SseJsonPatcher {
     const out: SsePushOutput = { batches: [], events: [], completedDocuments: [] };
     if (chunk.length === 0) return out;
 
+    if (this.bomState.kind === "saw-ef" || this.bomState.kind === "saw-ef-bb") {
+      this.fuseOuterAndThrow("InvalidUtf8", this.bomState.startCoords, [], []);
+    }
     const pendingByte = this.sseUtf8.pendingStartCoords();
     if (pendingByte !== null) {
       this.fuseOuterAndThrow("InvalidUtf8", pendingByte, [], []);
@@ -824,10 +827,26 @@ export class SseJsonPatcher {
       }
 
       if (unit >= 0xd800 && unit <= 0xdbff) {
+        if (this.outerTracker.bytesConsumed() + 1 > this.innerCfg.limits.maxTotalInputBytes) {
+          this.fuseOuterAndThrow(
+            "MaxInputBytesExceeded",
+            this.outerTracker.current(),
+            out.batches,
+            out.events.splice(0),
+          );
+        }
         this.pendingUtf16High = { unit, coords: this.outerTracker.current() };
         continue;
       }
       if (unit >= 0xdc00 && unit <= 0xdfff) {
+        if (this.outerTracker.bytesConsumed() + 1 > this.innerCfg.limits.maxTotalInputBytes) {
+          this.fuseOuterAndThrow(
+            "MaxInputBytesExceeded",
+            this.outerTracker.current(),
+            out.batches,
+            out.events.splice(0),
+          );
+        }
         this.fuseOuterAndThrow(
           "InvalidUtf8",
           this.outerTracker.current(),

@@ -1,0 +1,258 @@
+{
+  "schema_version": 1,
+  "valid_utf16_vectors": [
+    {
+      "name": "raw_emoji_authored_fffd_and_bmp_multibyte",
+      "allow_utf8_bom": false,
+      "surrogate_policy": "reject-lone-surrogates",
+      "units": [
+        123, 34, 107, 55357, 56832, 233, 34, 58, 34, 118, 65533, 55357, 56832, 55348, 56606, 20013, 34, 125
+      ],
+      "expected_canonical_json": "{\"k😀é\":\"v\ufffd😀𝄞中\"}"
+    },
+    {
+      "name": "bom_escaped_surrogates_and_chained_replace_fffd",
+      "allow_utf8_bom": true,
+      "surrogate_policy": "replace-with-fffd",
+      "units": [
+        65279, 123, 34, 115, 34, 58, 34,
+        92, 117, 68, 56, 51, 68, 92, 117, 68, 56, 51, 68, 92, 117, 68, 69, 48, 48,
+        92, 117, 70, 70, 70, 68, 65533, 34, 125
+      ],
+      "expected_canonical_json": "{\"s\":\"\ufffd😀\ufffd\ufffd\"}"
+    }
+  ],
+  "invalid_utf16_vectors": [
+    {
+      "name": "raw_trailing_high_surrogate_eof",
+      "surface": "raw",
+      "max_total_input_bytes": 1024,
+      "units": [34, 55357],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "raw_high_surrogate_followed_by_ascii",
+      "surface": "raw",
+      "max_total_input_bytes": 1024,
+      "units": [34, 55357, 97, 34],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "raw_high_surrogate_followed_by_high",
+      "surface": "raw",
+      "max_total_input_bytes": 1024,
+      "units": [34, 55357, 55357, 56832, 34],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "raw_lone_low_surrogate",
+      "surface": "raw",
+      "max_total_input_bytes": 1024,
+      "units": [34, 56832, 34],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "raw_high_surrogate_at_exact_cap",
+      "surface": "raw",
+      "max_total_input_bytes": 2,
+      "units": [34, 97, 55357, 56832, 34],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 2,
+      "expected_line": 1,
+      "expected_column": 3
+    },
+    {
+      "name": "raw_lone_low_surrogate_at_exact_cap",
+      "surface": "raw",
+      "max_total_input_bytes": 2,
+      "units": [34, 97, 56832, 34],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 2,
+      "expected_line": 1,
+      "expected_column": 3
+    },
+    {
+      "name": "sse_high_surrogate_at_exact_cap",
+      "surface": "sse",
+      "max_total_input_bytes": 6,
+      "units": [100, 97, 116, 97, 58, 32, 55357, 56832],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 6,
+      "expected_line": 1,
+      "expected_column": 7
+    },
+    {
+      "name": "sse_lone_low_surrogate_at_exact_cap",
+      "surface": "sse",
+      "max_total_input_bytes": 6,
+      "units": [100, 97, 116, 97, 58, 32, 56832],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 6,
+      "expected_line": 1,
+      "expected_column": 7
+    },
+    {
+      "name": "sse_trailing_high_surrogate_eof",
+      "surface": "sse",
+      "max_total_input_bytes": 1024,
+      "units": [100, 97, 116, 97, 58, 32, 34, 55357],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 7,
+      "expected_line": 1,
+      "expected_column": 8
+    }
+  ],
+  "mixed_encoding_collision_vectors": [
+    {
+      "name": "raw_pending_utf8_then_utf16",
+      "surface": "raw",
+      "first_kind": "bytes",
+      "first_bytes": [34, 240],
+      "second_kind": "utf16",
+      "second_units": [97],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "raw_pending_utf16_high_then_bytes",
+      "surface": "raw",
+      "first_kind": "utf16",
+      "first_units": [34, 55357],
+      "second_kind": "bytes",
+      "second_bytes": [97],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "raw_json",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "sse_pending_bom_ef_then_utf16",
+      "surface": "sse",
+      "first_kind": "bytes",
+      "first_bytes": [239],
+      "second_kind": "utf16",
+      "second_units": [100],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 0,
+      "expected_line": 1,
+      "expected_column": 1
+    },
+    {
+      "name": "sse_pending_bom_efbb_then_utf16",
+      "surface": "sse",
+      "first_kind": "bytes",
+      "first_bytes": [239, 187],
+      "second_kind": "utf16",
+      "second_units": [100],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 0,
+      "expected_line": 1,
+      "expected_column": 1
+    },
+    {
+      "name": "sse_pending_utf8_then_utf16",
+      "surface": "sse",
+      "first_kind": "bytes",
+      "first_bytes": [100, 97, 116, 97, 58, 32, 240],
+      "second_kind": "utf16",
+      "second_units": [97],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 6,
+      "expected_line": 1,
+      "expected_column": 7
+    },
+    {
+      "name": "sse_pending_utf16_high_then_bytes",
+      "surface": "sse",
+      "first_kind": "utf16",
+      "first_units": [100, 97, 116, 97, 58, 32, 55357],
+      "second_kind": "bytes",
+      "second_bytes": [97],
+      "expected_code": "InvalidUtf8",
+      "expected_layer": "outer_stream",
+      "expected_byte_offset": 6,
+      "expected_line": 1,
+      "expected_column": 7
+    }
+  ],
+  "theorem6_cap_minus_1_divergence": [
+    {
+      "name": "cesu8_bytes_at_cap_minus_1_hits_max_input_bytes",
+      "encoding": "bytes",
+      "max_total_input_bytes": 2,
+      "bytes": [34, 237, 160, 128, 34],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_byte_offset": 2,
+      "expected_line": 1,
+      "expected_column": 3
+    },
+    {
+      "name": "utf16_lone_high_followed_by_ascii_at_cap_minus_1_hits_invalid_utf8",
+      "encoding": "utf16",
+      "max_total_input_bytes": 2,
+      "units": [34, 55357, 97, 34],
+      "expected_code": "InvalidUtf8",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "utf16_lone_high_at_eof_cap_minus_1_hits_invalid_utf8",
+      "encoding": "utf16",
+      "max_total_input_bytes": 2,
+      "units": [34, 55357],
+      "expected_code": "InvalidUtf8",
+      "expected_byte_offset": 1,
+      "expected_line": 1,
+      "expected_column": 2
+    },
+    {
+      "name": "utf8_valid_4byte_scalar_at_cap_minus_1_hits_max_input_bytes",
+      "encoding": "bytes",
+      "max_total_input_bytes": 2,
+      "bytes": [34, 240, 159, 152, 128, 34],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_byte_offset": 2,
+      "expected_line": 1,
+      "expected_column": 3
+    },
+    {
+      "name": "utf16_valid_surrogate_pair_at_cap_minus_1_matches_utf8_cap",
+      "encoding": "utf16",
+      "max_total_input_bytes": 2,
+      "units": [34, 55357, 56832, 34],
+      "expected_code": "MaxInputBytesExceeded",
+      "expected_byte_offset": 2,
+      "expected_line": 1,
+      "expected_column": 3
+    }
+  ]
+}

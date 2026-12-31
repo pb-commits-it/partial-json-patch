@@ -12,7 +12,7 @@
 
 use crate::error::{ErrorCode, ErrorLayer, LineTracker, ParseError, PartialOutput, SourceCoords};
 use crate::patch::{decode_rfc6901_pointer, BatchPhase, PatchBatch, ReplayError, StreamEvent};
-use crate::utf8::{Utf8Decoder, Utf8Step};
+use crate::utf8::{Utf16Step, Utf16StreamDecoder, Utf8Decoder, Utf8Step};
 use crate::value::{JsonValue, VerifiedDocument};
 use crate::{DuplicateKeyPolicy, NumberMode, OutputMode, ParserConfig, PartialJsonPatcher};
 
@@ -188,6 +188,7 @@ pub struct SseJsonPatcher {
     outer_tracker: LineTracker,
     bom_state: BomStripState,
     sse_utf8: Utf8Decoder,
+    utf16_decoder: Utf16StreamDecoder,
     sse_saw_cr: bool,
     line_buf: Vec<u8>,
     sse_line_bytes: usize,
@@ -258,6 +259,7 @@ impl SseJsonPatcher {
             outer_tracker: LineTracker::new(),
             bom_state: BomStripState::AtStreamStart,
             sse_utf8: Utf8Decoder::new(),
+            utf16_decoder: Utf16StreamDecoder::new(),
             sse_saw_cr: false,
             line_buf: Vec::new(),
             sse_line_bytes: 0,
@@ -292,6 +294,7 @@ impl SseJsonPatcher {
         self.outer_tracker.reset();
         self.bom_state = BomStripState::AtStreamStart;
         self.sse_utf8.reset();
+        self.utf16_decoder.reset();
         self.sse_saw_cr = false;
         self.line_buf.clear();
         self.sse_line_bytes = 0;
@@ -748,6 +751,61 @@ impl SseJsonPatcher {
         }
     }
 
+    fn feed_outer_byte(&mut self, byte: u8, out: &mut SsePushOutput) -> Result<(), ParseError> {
+        // Step 2: Outer raw byte cap counts outer stream bytes fed to push()/push_utf16()
+        if self.outer_tracker.bytes_consumed() + 1 > self.inner_cfg.limits.max_total_input_bytes {
+            let coords = self.outer_tracker.current();
+            return Err(self.fuse_outer_error(
+                ErrorCode::MaxInputBytesExceeded,
+                coords,
+                &out.batches,
+                std::mem::take(&mut out.events),
+            ));
+        }
+
+        let byte_coords = self.outer_tracker.advance(byte);
+
+        match self.bom_state {
+            BomStripState::AtStreamStart => {
+                if byte == 0xEF {
+                    self.bom_state = BomStripState::SawEf {
+                        start_coords: byte_coords,
+                    };
+                    return Ok(());
+                }
+                self.bom_state = BomStripState::Done;
+                self.feed_post_bom_byte(byte, byte_coords, out)?;
+            }
+            BomStripState::SawEf { start_coords } => {
+                if byte == 0xBB {
+                    self.bom_state = BomStripState::SawEfBb { start_coords };
+                    return Ok(());
+                }
+                self.bom_state = BomStripState::Done;
+                self.feed_post_bom_byte(0xEF, start_coords, out)?;
+                self.feed_post_bom_byte(byte, byte_coords, out)?;
+            }
+            BomStripState::SawEfBb { start_coords } => {
+                if byte == 0xBF {
+                    // Strip single leading UTF-8 BOM at stream offset 0.
+                    self.bom_state = BomStripState::Done;
+                    return Ok(());
+                }
+                self.bom_state = BomStripState::Done;
+                let mut second_coords = start_coords;
+                second_coords.byte_offset += 1;
+                second_coords.column += 1;
+                self.feed_post_bom_byte(0xEF, start_coords, out)?;
+                self.feed_post_bom_byte(0xBB, second_coords, out)?;
+                self.feed_post_bom_byte(byte, byte_coords, out)?;
+            }
+            BomStripState::Done => {
+                self.feed_post_bom_byte(byte, byte_coords, out)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<SsePushOutput, ParseError> {
         self.check_not_fused()?;
 
@@ -755,11 +813,60 @@ impl SseJsonPatcher {
             return Ok(SsePushOutput::empty());
         }
 
-        let mut out = SsePushOutput::empty();
+        if let Some(high) = self.utf16_decoder.take_pending_high() {
+            return Err(self.fuse_outer_error(
+                ErrorCode::InvalidUtf8,
+                high.coords,
+                &[],
+                Vec::new(),
+            ));
+        }
 
+        let mut out = SsePushOutput::empty();
         for &byte in chunk {
-            // Step 2: Outer raw byte cap counts outer stream bytes fed to push()
-            if self.outer_tracker.bytes_consumed() + 1 > self.inner_cfg.limits.max_total_input_bytes
+            self.feed_outer_byte(byte, &mut out)?;
+        }
+
+        Ok(out)
+    }
+
+    /// Consumes a chunk of UTF-16 code units incrementally into the SSE stream with
+    /// strict surrogate-pair validation, pending-BOM rejection, and exact byte-cap precedence.
+    pub fn push_utf16(&mut self, units: &[u16]) -> Result<SsePushOutput, ParseError> {
+        self.check_not_fused()?;
+
+        if units.is_empty() {
+            return Ok(SsePushOutput::empty());
+        }
+
+        match self.bom_state {
+            BomStripState::SawEf { start_coords } | BomStripState::SawEfBb { start_coords } => {
+                return Err(self.fuse_outer_error(
+                    ErrorCode::InvalidUtf8,
+                    start_coords,
+                    &[],
+                    Vec::new(),
+                ));
+            }
+            BomStripState::AtStreamStart | BomStripState::Done => {}
+        }
+        if let Some(start_coords) = self.sse_utf8.pending_start_coords() {
+            return Err(self.fuse_outer_error(
+                ErrorCode::InvalidUtf8,
+                start_coords,
+                &[],
+                Vec::new(),
+            ));
+        }
+
+        let mut out = SsePushOutput::empty();
+        let mut utf8_buf = [0u8; 4];
+
+        for &unit in units {
+            if self.utf16_decoder.pending_high().is_none()
+                && (0xD800..=0xDFFF).contains(&unit)
+                && self.outer_tracker.bytes_consumed() + 1
+                    > self.inner_cfg.limits.max_total_input_bytes
             {
                 let coords = self.outer_tracker.current();
                 return Err(self.fuse_outer_error(
@@ -770,44 +877,22 @@ impl SseJsonPatcher {
                 ));
             }
 
-            let byte_coords = self.outer_tracker.advance(byte);
-
-            match self.bom_state {
-                BomStripState::AtStreamStart => {
-                    if byte == 0xEF {
-                        self.bom_state = BomStripState::SawEf {
-                            start_coords: byte_coords,
-                        };
-                        continue;
-                    }
-                    self.bom_state = BomStripState::Done;
-                    self.feed_post_bom_byte(byte, byte_coords, &mut out)?;
+            let cur_coords = self.outer_tracker.current();
+            match self.utf16_decoder.push_unit(unit, cur_coords) {
+                Utf16Step::Incomplete => {}
+                Utf16Step::Invalid { start_coords } => {
+                    return Err(self.fuse_outer_error(
+                        ErrorCode::InvalidUtf8,
+                        start_coords,
+                        &out.batches,
+                        std::mem::take(&mut out.events),
+                    ));
                 }
-                BomStripState::SawEf { start_coords } => {
-                    if byte == 0xBB {
-                        self.bom_state = BomStripState::SawEfBb { start_coords };
-                        continue;
+                Utf16Step::Scalar(ch) => {
+                    let encoded = ch.encode_utf8(&mut utf8_buf);
+                    for &b in encoded.as_bytes() {
+                        self.feed_outer_byte(b, &mut out)?;
                     }
-                    self.bom_state = BomStripState::Done;
-                    self.feed_post_bom_byte(0xEF, start_coords, &mut out)?;
-                    self.feed_post_bom_byte(byte, byte_coords, &mut out)?;
-                }
-                BomStripState::SawEfBb { start_coords } => {
-                    if byte == 0xBF {
-                        // Strip single leading UTF-8 BOM at stream offset 0.
-                        self.bom_state = BomStripState::Done;
-                        continue;
-                    }
-                    self.bom_state = BomStripState::Done;
-                    let mut second_coords = start_coords;
-                    second_coords.byte_offset += 1;
-                    second_coords.column += 1;
-                    self.feed_post_bom_byte(0xEF, start_coords, &mut out)?;
-                    self.feed_post_bom_byte(0xBB, second_coords, &mut out)?;
-                    self.feed_post_bom_byte(byte, byte_coords, &mut out)?;
-                }
-                BomStripState::Done => {
-                    self.feed_post_bom_byte(byte, byte_coords, &mut out)?;
                 }
             }
         }
@@ -826,7 +911,15 @@ impl SseJsonPatcher {
         // 1. AlreadyFailed
         self.check_not_fused()?;
 
-        // 2. Incomplete UTF-8 sequence in BOM prefix or SSE line fails closed BEFORE DiscardIncompleteTail
+        // 2. Incomplete UTF-16 surrogate or UTF-8 sequence in BOM prefix / SSE line fails closed BEFORE DiscardIncompleteTail
+        if let Some(high) = self.utf16_decoder.take_pending_high() {
+            return Err(self.fuse_outer_error(
+                ErrorCode::InvalidUtf8,
+                high.coords,
+                &[],
+                Vec::new(),
+            ));
+        }
         match self.bom_state {
             BomStripState::SawEf { start_coords } | BomStripState::SawEfBb { start_coords } => {
                 return Err(self.fuse_outer_error(

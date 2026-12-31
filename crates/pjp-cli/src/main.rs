@@ -14,10 +14,11 @@ use std::process::ExitCode;
 
 use partial_json_patch::value::write_json_escaped_str;
 use partial_json_patch::{
-    ArrayShiftLimit, BatchLogReplayer, DiscriminatorRule, DuplicateKeyPolicy, ErrorCode, JsonValue,
-    NumberMode, OutputMode, ParseError, ParserConfig, ParserLimits, PartialJsonPatcher, PatchBatch,
-    ProvisionalRoot, ReplayError, ReplayLimits, ReplayOptions, SplitBatchError, SseEnvelopeConfig,
-    SseEofPolicy, SseJsonPatcher, StreamEvent, StringEmitMode, SurrogatePolicy,
+    close_syntactic_reader, ArrayShiftLimit, BatchLogReplayer, DiscriminatorRule,
+    DuplicateKeyPolicy, JsonValue, NumberMode, OutputMode, ParseError, ParserConfig, ParserLimits,
+    PartialJsonPatcher, PatchBatch, ProvisionalRoot, ReplayError, ReplayLimits, ReplayOptions,
+    SplitBatchError, SseEnvelopeConfig, SseEofPolicy, SseJsonPatcher, StreamEvent, StringEmitMode,
+    SurrogatePolicy,
 };
 
 const EXIT_OK: u8 = 0;
@@ -927,7 +928,7 @@ fn cmd_close(args: &[String]) -> u8 {
         i += 1;
     }
 
-    let mut reader = match open_input(input_path.as_deref()) {
+    let reader = match open_input(input_path.as_deref()) {
         Ok(r) => r,
         Err(msg) => {
             eprintln!("error: {msg}");
@@ -935,66 +936,46 @@ fn cmd_close(args: &[String]) -> u8 {
         }
     };
 
-    let mut patcher = PartialJsonPatcher::new(cfg);
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("error: read failed: {e}");
-                return EXIT_SYNTAX_OR_PROTOCOL;
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    run_close_to_writer(reader, cfg, &mut lock)
+}
+
+fn run_close_to_writer<R: Read, W: Write>(reader: R, cfg: ParserConfig, out: &mut W) -> u8 {
+    let outcome = match close_syntactic_reader(reader, cfg) {
+        Ok(o) => o,
+        Err(err) => return emit_parse_error_and_code(&err),
+    };
+
+    let mut out_bytes = Vec::new();
+    if outcome.complete {
+        match outcome.snapshot.root {
+            ProvisionalRoot::Value(val) => {
+                out_bytes
+                    .extend_from_slice(b"{\"complete\":true,\"state\":\"complete\",\"value\":");
+                val.write_canonical_json(&mut out_bytes);
+                out_bytes.extend_from_slice(b"}\n");
             }
-        };
-        if let Err(err) = patcher.push(&buf[..n]) {
-            return emit_parse_error_and_code(&err);
+            ProvisionalRoot::Pending => {
+                unreachable!("complete ClosureOutcome always carries finalized value")
+            }
+        }
+    } else {
+        match outcome.snapshot.root {
+            ProvisionalRoot::Pending => {
+                out_bytes.extend_from_slice(
+                    b"{\"complete\":false,\"state\":\"pending\",\"value\":null}\n",
+                );
+            }
+            ProvisionalRoot::Value(val) => {
+                out_bytes
+                    .extend_from_slice(b"{\"complete\":false,\"state\":\"provisional\",\"value\":");
+                val.write_canonical_json(&mut out_bytes);
+                out_bytes.extend_from_slice(b"}\n");
+            }
         }
     }
-
-    let snap = patcher
-        .snapshot_provisional()
-        .expect("retain_document_tree is true");
-    let total_bytes = patcher.bytes_consumed();
-
-    match patcher.finish() {
-        Ok((_, Some(verified))) => {
-            let mut out_bytes = Vec::new();
-            out_bytes.extend_from_slice(b"{\"complete\":true,\"state\":\"complete\",\"value\":");
-            verified.value().write_canonical_json(&mut out_bytes);
-            out_bytes.extend_from_slice(b"}\n");
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            write_and_flush_bytes(&mut lock, &out_bytes)
-        }
-        Ok((_, None)) => unreachable!(),
-        Err(err) => {
-            let is_truncated_prefix = matches!(err.code, ErrorCode::UnexpectedEof)
-                || (matches!(err.code, ErrorCode::InvalidUtf8)
-                    && err.byte_offset.saturating_add(3) >= total_bytes);
-            if !is_truncated_prefix {
-                return emit_parse_error_and_code(&err);
-            }
-
-            let mut out_bytes = Vec::new();
-            match snap.root {
-                ProvisionalRoot::Pending => {
-                    out_bytes.extend_from_slice(
-                        b"{\"complete\":false,\"state\":\"pending\",\"value\":null}\n",
-                    );
-                }
-                ProvisionalRoot::Value(val) => {
-                    out_bytes.extend_from_slice(
-                        b"{\"complete\":false,\"state\":\"provisional\",\"value\":",
-                    );
-                    val.write_canonical_json(&mut out_bytes);
-                    out_bytes.extend_from_slice(b"}\n");
-                }
-            }
-            let stdout = io::stdout();
-            let mut lock = stdout.lock();
-            write_and_flush_bytes(&mut lock, &out_bytes)
-        }
-    }
+    write_and_flush_bytes(out, &out_bytes)
 }
 
 #[cfg(test)]
@@ -1044,5 +1025,39 @@ mod tests {
             write_and_flush_bytes(&mut w3, b"{\"complete\":true}\n"),
             EXIT_SYNTAX_OR_PROTOCOL
         );
+    }
+
+    #[test]
+    fn close_prints_bare_scalar_and_enforces_bounded_input_limits() {
+        let mut out = Vec::new();
+        let rc = run_close_to_writer(&b"42"[..], ParserConfig::default(), &mut out);
+        assert_eq!(rc, EXIT_OK);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"complete\":true,\"state\":\"complete\",\"value\":42}\n"
+        );
+
+        let mut out_arr = Vec::new();
+        let rc_arr = run_close_to_writer(&b"[42"[..], ParserConfig::default(), &mut out_arr);
+        assert_eq!(rc_arr, EXIT_OK);
+        assert_eq!(
+            String::from_utf8(out_arr).unwrap(),
+            "{\"complete\":false,\"state\":\"provisional\",\"value\":[]}\n"
+        );
+
+        let mut cfg = ParserConfig::default();
+        cfg.limits.max_total_input_bytes = 16;
+
+        let spaces = [b' '; 100];
+        let mut out_spaces = Vec::new();
+        let rc_spaces = run_close_to_writer(&spaces[..], cfg.clone(), &mut out_spaces);
+        assert_eq!(rc_spaces, EXIT_LIMIT);
+        assert!(out_spaces.is_empty());
+
+        let zeros = [0u8; 100];
+        let mut out_zeros = Vec::new();
+        let rc_zeros = run_close_to_writer(&zeros[..], cfg, &mut out_zeros);
+        assert_eq!(rc_zeros, EXIT_SYNTAX_OR_PROTOCOL);
+        assert!(out_zeros.is_empty());
     }
 }

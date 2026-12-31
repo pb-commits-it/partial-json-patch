@@ -33,6 +33,7 @@ pub mod utf8;
 pub mod value;
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 
 pub use closure::{ProvisionalRoot, ProvisionalSnapshot};
 pub use error::{ErrorCode, ErrorLayer, LineTracker, ParseError, PartialOutput, SourceCoords};
@@ -63,6 +64,7 @@ pub use sse::{
     CompletedSseDocument, DiscriminatorRule, ScalarDiscriminator, SseEnvelopeConfig, SseEofPolicy,
     SseJsonPatcher, SsePayloadMode, SsePushOutput,
 };
+pub use utf8::{PendingUtf16High, Utf16Step, Utf16StreamDecoder};
 pub use value::{JsonNumber, JsonValue, VerifiedDocument};
 
 use closure::{build_provisional_root_with_keys, DomContainer};
@@ -225,6 +227,7 @@ pub struct PartialJsonPatcher {
     // Grammar state (Sigma_gram):
     line_tracker: LineTracker,
     structural_utf8: Utf8Decoder,
+    utf16_decoder: Utf16StreamDecoder,
     cursor: CursorState,
     stack: Vec<ContainerFrame>,
     pointer: PointerTracker,
@@ -258,6 +261,7 @@ impl PartialJsonPatcher {
             doc_index,
             line_tracker: LineTracker::new(),
             structural_utf8: Utf8Decoder::new(),
+            utf16_decoder: Utf16StreamDecoder::new(),
             cursor: CursorState::ExpectRoot,
             stack: Vec::new(),
             pointer: PointerTracker::new(materialize_ptr),
@@ -297,6 +301,7 @@ impl PartialJsonPatcher {
         let materialize_ptr = self.cfg.output_mode.emits_patches();
         self.line_tracker.reset();
         self.structural_utf8.reset();
+        self.utf16_decoder.reset();
         self.cursor = CursorState::ExpectRoot;
         self.stack.clear();
         self.pointer.reset(materialize_ptr);
@@ -1336,12 +1341,105 @@ impl PartialJsonPatcher {
             });
         }
 
+        if let Some(high) = self.utf16_decoder.take_pending_high() {
+            return Err(self.fuse_error(
+                ErrorCode::InvalidUtf8,
+                high.coords,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+
         let mut ops_out = Vec::new();
         let mut events_out = Vec::new();
 
         for &byte in chunk {
-            // Step 2: Raw input byte cap BEFORE advancing grammar
-            if self.line_tracker.bytes_consumed() + 1 > self.cfg.limits.max_total_input_bytes {
+            self.feed_single_byte(byte, &mut ops_out, &mut events_out)?;
+        }
+
+        // End-of-push open-string schedule check (runs only if all bytes in `chunk` succeeded)
+        if let Err((code, err_coords)) =
+            self.flush_open_string_end_of_push(false, &mut ops_out, &mut events_out)
+        {
+            return Err(self.fuse_error(code, err_coords, ops_out, events_out));
+        }
+
+        Ok(PushOutput {
+            patches: self.build_provisional_batch(ops_out),
+            events: events_out,
+        })
+    }
+
+    fn feed_single_byte(
+        &mut self,
+        byte: u8,
+        ops_out: &mut Vec<PatchOp>,
+        events_out: &mut Vec<StreamEvent>,
+    ) -> Result<(), ParseError> {
+        // Step 2: Raw input byte cap BEFORE advancing grammar
+        if self.line_tracker.bytes_consumed() + 1 > self.cfg.limits.max_total_input_bytes {
+            let coords = self.line_tracker.current();
+            return Err(self.fuse_error(
+                ErrorCode::MaxInputBytesExceeded,
+                coords,
+                std::mem::take(ops_out),
+                std::mem::take(events_out),
+            ));
+        }
+
+        let byte_coords = self.line_tracker.advance(byte);
+        if let Err((code, err_coords)) = self.process_byte(byte, byte_coords, ops_out, events_out) {
+            return Err(self.fuse_error(
+                code,
+                err_coords,
+                std::mem::take(ops_out),
+                std::mem::take(events_out),
+            ));
+        }
+        Ok(())
+    }
+
+    fn pending_byte_utf8_coords(&self) -> Option<SourceCoords> {
+        match &self.cursor {
+            CursorState::InObjectKey => self.key_lexer.pending_utf8_coords(),
+            CursorState::InValueString { .. } => self.val_str_lexer.pending_utf8_coords(),
+            _ => self.structural_utf8.pending_start_coords(),
+        }
+    }
+
+    /// Consumes a chunk of UTF-16 code units incrementally with strict surrogate-pair
+    /// reassembly across chunk boundaries and zero `U+FFFD` invention.
+    pub fn push_utf16(&mut self, units: &[u16]) -> Result<PushOutput, ParseError> {
+        // Step 1: AlreadyFailed guard
+        self.check_not_fused()?;
+
+        if units.is_empty() {
+            return Ok(PushOutput {
+                patches: PatchBatch::empty_provisional(self.doc_index),
+                events: Vec::new(),
+            });
+        }
+
+        if let Some(start_coords) = self.pending_byte_utf8_coords() {
+            return Err(self.fuse_error(
+                ErrorCode::InvalidUtf8,
+                start_coords,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+
+        let mut ops_out = Vec::new();
+        let mut events_out = Vec::new();
+        let mut utf8_buf = [0u8; 4];
+
+        for &unit in units {
+            // Step 2 > Step 3 precedence: check max_total_input_bytes BEFORE buffering
+            // a high surrogate or rejecting a lone low surrogate.
+            if self.utf16_decoder.pending_high().is_none()
+                && (0xD800..=0xDFFF).contains(&unit)
+                && self.line_tracker.bytes_consumed() + 1 > self.cfg.limits.max_total_input_bytes
+            {
                 let coords = self.line_tracker.current();
                 return Err(self.fuse_error(
                     ErrorCode::MaxInputBytesExceeded,
@@ -1351,15 +1449,26 @@ impl PartialJsonPatcher {
                 ));
             }
 
-            let byte_coords = self.line_tracker.advance(byte);
-            if let Err((code, err_coords)) =
-                self.process_byte(byte, byte_coords, &mut ops_out, &mut events_out)
-            {
-                return Err(self.fuse_error(code, err_coords, ops_out, events_out));
+            let cur_coords = self.line_tracker.current();
+            match self.utf16_decoder.push_unit(unit, cur_coords) {
+                Utf16Step::Incomplete => {}
+                Utf16Step::Invalid { start_coords } => {
+                    return Err(self.fuse_error(
+                        ErrorCode::InvalidUtf8,
+                        start_coords,
+                        ops_out,
+                        events_out,
+                    ));
+                }
+                Utf16Step::Scalar(ch) => {
+                    let encoded = ch.encode_utf8(&mut utf8_buf);
+                    for &b in encoded.as_bytes() {
+                        self.feed_single_byte(b, &mut ops_out, &mut events_out)?;
+                    }
+                }
             }
         }
 
-        // End-of-push open-string schedule check (runs only if all bytes in `chunk` succeeded)
         if let Err((code, err_coords)) =
             self.flush_open_string_end_of_push(false, &mut ops_out, &mut events_out)
         {
@@ -1476,13 +1585,16 @@ impl PartialJsonPatcher {
         // 1. AlreadyFailed
         self.check_not_fused()?;
 
-        // 2. Incomplete multi-byte UTF-8 sequence -> InvalidUtf8 @ utf8_start_offset
-        let pending_utf8 = match &self.cursor {
-            CursorState::InObjectKey => self.key_lexer.pending_utf8_coords(),
-            CursorState::InValueString { .. } => self.val_str_lexer.pending_utf8_coords(),
-            _ => self.structural_utf8.pending_start_coords(),
-        };
-        if let Some(start_coords) = pending_utf8 {
+        // 2. Incomplete UTF-16 surrogate or multi-byte UTF-8 sequence -> InvalidUtf8
+        if let Some(high) = self.utf16_decoder.take_pending_high() {
+            return Err(self.fuse_error(
+                ErrorCode::InvalidUtf8,
+                high.coords,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        if let Some(start_coords) = self.pending_byte_utf8_coords() {
             return Err(self.fuse_error(
                 ErrorCode::InvalidUtf8,
                 start_coords,
@@ -1555,4 +1667,80 @@ impl PartialJsonPatcher {
 
         Ok((batch, events_out, verified))
     }
+}
+
+/// Outcome of streaming syntactic prefix closure via [`close_syntactic_reader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureOutcome {
+    pub snapshot: ProvisionalSnapshot,
+    pub complete: bool,
+}
+
+/// Streams a reader in bounded 4 KiB chunks into [`PartialJsonPatcher`] without
+/// unbounded buffering, returning either the finalized verified root (`complete: true`)
+/// or the syntactic prefix closure (`complete: false`) on truncated prefixes.
+///
+/// Any syntax, invalid-UTF-8 (non-EOF-tail), or resource-limit error fails closed.
+pub fn close_syntactic_reader<R: Read>(
+    mut reader: R,
+    mut cfg: ParserConfig,
+) -> Result<ClosureOutcome, ParseError> {
+    cfg.output_mode = OutputMode::EventsOnly;
+    cfg.retain_document_tree = true;
+    cfg.limits.max_emitted_bytes = u64::MAX;
+
+    let mut patcher = PartialJsonPatcher::new(cfg);
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                patcher.push(&buf[..n])?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(ParseError::new(
+                    ErrorCode::UnexpectedByte,
+                    ErrorLayer::RawJson,
+                    patcher.line_tracker.current(),
+                ));
+            }
+        }
+    }
+
+    let snap = patcher
+        .snapshot_provisional()
+        .expect("retain_document_tree is true");
+    let total_bytes = patcher.bytes_consumed();
+
+    match patcher.finish() {
+        Ok((_, Some(verified))) => Ok(ClosureOutcome {
+            snapshot: ProvisionalSnapshot {
+                root: ProvisionalRoot::Value(verified.into_value()),
+                bytes_consumed: total_bytes,
+            },
+            complete: true,
+        }),
+        Ok((_, None)) => unreachable!("retain_document_tree is true"),
+        Err(err) => {
+            let is_truncated_prefix = matches!(err.code, ErrorCode::UnexpectedEof)
+                || (matches!(err.code, ErrorCode::InvalidUtf8)
+                    && err.byte_offset.saturating_add(3) >= total_bytes);
+            if is_truncated_prefix {
+                Ok(ClosureOutcome {
+                    snapshot: snap,
+                    complete: false,
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Convenience helper computing syntactic prefix closure of a UTF-8 JSON byte slice,
+/// sharing the exact implementation and limits of [`close_syntactic_reader`].
+pub fn close_syntactic(input: &[u8], cfg: ParserConfig) -> Result<ProvisionalSnapshot, ParseError> {
+    let outcome = close_syntactic_reader(input, cfg)?;
+    Ok(outcome.snapshot)
 }
