@@ -18,8 +18,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "test": "tsc && node --test dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js dist/test/rfc_patch.test.js dist/test/schema_streaming.test.js dist/test/chunk_boundary_equivalence.test.js",
-    "test:coverage": "tsc && node --test --experimental-test-coverage dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js dist/test/rfc_patch.test.js dist/test/schema_streaming.test.js dist/test/chunk_boundary_equivalence.test.js",
+    "test": "tsc && node --test dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js dist/test/rfc_patch.test.js dist/test/schema_streaming.test.js dist/test/chunk_boundary_equivalence.test.js dist/test/adversarial_dos_fuzz.test.js",
+    "test:coverage": "tsc && node --test --experimental-test-coverage dist/test/exhaustive.test.js dist/test/protocol.test.js dist/test/oracle.test.js dist/test/cross_lang_parity.test.js dist/test/rfc_patch.test.js dist/test/schema_streaming.test.js dist/test/chunk_boundary_equivalence.test.js dist/test/adversarial_dos_fuzz.test.js",
     "bench:smoke": "tsc && node dist/src/bench.js --suite smoke",
     "bench:full": "tsc && node dist/src/bench.js --suite full"
   },

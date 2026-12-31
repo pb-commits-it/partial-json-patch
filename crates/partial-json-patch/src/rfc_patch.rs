@@ -1178,6 +1178,8 @@ fn measure_container_depth_budgeted(
                 for item in items {
                     if matches!(item, JsonValue::Array(_) | JsonValue::Object(_)) {
                         stack.push((item, d));
+                    } else {
+                        charge_traversal_node(traversal_nodes, max_traversal_nodes)?;
                     }
                 }
             }
@@ -1189,6 +1191,8 @@ fn measure_container_depth_budgeted(
                 for child in map.values() {
                     if matches!(child, JsonValue::Array(_) | JsonValue::Object(_)) {
                         stack.push((child, d));
+                    } else {
+                        charge_traversal_node(traversal_nodes, max_traversal_nodes)?;
                     }
                 }
             }

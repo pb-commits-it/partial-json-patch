@@ -804,6 +804,8 @@ function measureContainerDepthBudgeted(
         const child = node[i]!;
         if (typeof child === "object" && child !== null && !isRawNumber(child)) {
           stack.push({ node: child, depthAbove: d });
+        } else {
+          chargeTraversalNode(txStats, maxTraversalNodes);
         }
       }
     } else if (isPlainJsonObject(node)) {
@@ -816,6 +818,8 @@ function measureContainerDepthBudgeted(
         const child = node[k]!;
         if (typeof child === "object" && child !== null && !isRawNumber(child)) {
           stack.push({ node: child, depthAbove: d });
+        } else {
+          chargeTraversalNode(txStats, maxTraversalNodes);
         }
       }
     }
