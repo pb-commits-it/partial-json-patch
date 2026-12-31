@@ -355,29 +355,85 @@ export type FullPatchOp =
   | FullCopyPatchOp
   | FullTestPatchOp;
 
-export function serializeFullPatchOp(op: FullPatchOp): string {
-  switch (op.op) {
+/** Default serialized output-byte cap for RFC 6902 diffing and serialization (256 MiB). */
+export const DEFAULT_DIFF_MAX_OUTPUT_BYTES = 268_435_456;
+
+function estimateFullPatchOpWireBytes(op: FullPatchOp): number {
+  const valid = validateFullPatchOpShape(op, 0);
+  switch (valid.op) {
     case "add":
-      return `{"op":"add","path":${escapeJsonString(op.path)},"value":${serializeCanonicalJson(op.value)}}`;
+      return 31 + jsonEscapedContentUtf8Len(valid.path) + canonicalUtf8ByteLength(valid.value);
     case "remove":
-      return `{"op":"remove","path":${escapeJsonString(op.path)}}`;
+      return 25 + jsonEscapedContentUtf8Len(valid.path);
     case "replace":
-      return `{"op":"replace","path":${escapeJsonString(op.path)},"value":${serializeCanonicalJson(op.value)}}`;
+      return 35 + jsonEscapedContentUtf8Len(valid.path) + canonicalUtf8ByteLength(valid.value);
     case "move":
-      return `{"op":"move","from":${escapeJsonString(op.from)},"path":${escapeJsonString(op.path)}}`;
+      return (
+        33 + jsonEscapedContentUtf8Len(valid.from) + jsonEscapedContentUtf8Len(valid.path)
+      );
     case "copy":
-      return `{"op":"copy","from":${escapeJsonString(op.from)},"path":${escapeJsonString(op.path)}}`;
+      return (
+        33 + jsonEscapedContentUtf8Len(valid.from) + jsonEscapedContentUtf8Len(valid.path)
+      );
     case "test":
-      return `{"op":"test","path":${escapeJsonString(op.path)},"value":${serializeCanonicalJson(op.value)}}`;
+      return 32 + jsonEscapedContentUtf8Len(valid.path) + canonicalUtf8ByteLength(valid.value);
+    default:
+      throw new FullPatchError("InvalidPatchJson", "unsupported patch op");
   }
 }
 
-export function serializeFullPatchOps(ops: readonly FullPatchOp[]): string {
-  const parts: string[] = [];
-  for (let i = 0; i < ops.length; i += 1) {
-    parts.push(serializeFullPatchOp(ops[i]!));
+export function serializeFullPatchOp(op: FullPatchOp): string {
+  const valid = validateFullPatchOpShape(op, 0);
+  switch (valid.op) {
+    case "add":
+      return `{"op":"add","path":${escapeJsonString(valid.path)},"value":${serializeCanonicalJson(valid.value)}}`;
+    case "remove":
+      return `{"op":"remove","path":${escapeJsonString(valid.path)}}`;
+    case "replace":
+      return `{"op":"replace","path":${escapeJsonString(valid.path)},"value":${serializeCanonicalJson(valid.value)}}`;
+    case "move":
+      return `{"op":"move","from":${escapeJsonString(valid.from)},"path":${escapeJsonString(valid.path)}}`;
+    case "copy":
+      return `{"op":"copy","from":${escapeJsonString(valid.from)},"path":${escapeJsonString(valid.path)}}`;
+    case "test":
+      return `{"op":"test","path":${escapeJsonString(valid.path)},"value":${serializeCanonicalJson(valid.value)}}`;
+    default:
+      throw new FullPatchError("InvalidPatchJson", "unsupported patch op");
   }
-  return `[${parts.join(",")}]`;
+}
+
+export function serializeFullPatchOps(
+  ops: readonly FullPatchOp[],
+  maxOutputBytes: number = DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+): string {
+  const cap = validateNonNegSafeInt(
+    maxOutputBytes,
+    "maxOutputBytes",
+    DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+  );
+  let totalBytes = 2; // "[]"
+  if (totalBytes > cap) {
+    throw new FullPatchError("MaxOutputBytesExceeded");
+  }
+  for (let i = 0; i < ops.length; i += 1) {
+    const opBytes = estimateFullPatchOpWireBytes(ops[i]!);
+    totalBytes += (i > 0 ? 1 : 0) + opBytes;
+    if (totalBytes > cap) {
+      throw new FullPatchError("MaxOutputBytesExceeded");
+    }
+  }
+  try {
+    const parts: string[] = new Array<string>(ops.length);
+    for (let i = 0; i < ops.length; i += 1) {
+      parts[i] = serializeFullPatchOp(ops[i]!);
+    }
+    return `[${parts.join(",")}]`;
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new FullPatchError("MaxOutputBytesExceeded", err.message);
+    }
+    throw err;
+  }
 }
 
 export interface FullPatchLimits extends ReplayLimits {
@@ -490,6 +546,7 @@ export type FullPatchErrorCode =
   | "MaxTxClonedBytesExceeded"
   | "MaxTxClonedNodesExceeded"
   | "MaxTxTraversalNodesExceeded"
+  | "MaxOutputBytesExceeded"
   | "MergePatchNullValueAmbiguity"
   | "InvalidPatchJson";
 
@@ -520,8 +577,71 @@ export class FullPatchError extends Error {
       this.code === "MaxArrayShiftsExceeded" ||
       this.code === "MaxTxClonedBytesExceeded" ||
       this.code === "MaxTxClonedNodesExceeded" ||
-      this.code === "MaxTxTraversalNodesExceeded"
+      this.code === "MaxTxTraversalNodesExceeded" ||
+      this.code === "MaxOutputBytesExceeded"
     );
+  }
+}
+
+function validateFullPatchOpShape(raw: unknown, opIndex: number): FullPatchOp {
+  if (!isPlainJsonObject(raw)) {
+    throw new FullPatchError("InvalidPatchJson", `op ${opIndex} must be a JSON object`, {
+      opIndex,
+    });
+  }
+  const opVal = getOwnDataProperty(raw, "op");
+  if (typeof opVal !== "string") {
+    throw new FullPatchError("InvalidPatchJson", `op ${opIndex} requires string 'op' member`, {
+      opIndex,
+    });
+  }
+  const rawPath = getOwnDataProperty(raw, "path");
+  const pathExtra = typeof rawPath === "string" ? { opIndex, path: rawPath } : { opIndex };
+  if (
+    opVal !== "add" &&
+    opVal !== "remove" &&
+    opVal !== "replace" &&
+    opVal !== "move" &&
+    opVal !== "copy" &&
+    opVal !== "test"
+  ) {
+    throw new FullPatchError(
+      "InvalidPatchJson",
+      `op ${opIndex} has unsupported op ${JSON.stringify(opVal)}`,
+      pathExtra,
+    );
+  }
+  if (typeof rawPath !== "string") {
+    throw new FullPatchError("InvalidPatchJson", `op ${opIndex} requires string 'path' member`, {
+      opIndex,
+    });
+  }
+  switch (opVal) {
+    case "add":
+    case "replace":
+    case "test":
+      if (!hasOwnDataProperty(raw, "value") || raw["value"] === undefined) {
+        throw new FullPatchError(
+          "InvalidPatchJson",
+          `op ${opIndex} ('${opVal}') requires 'value' member`,
+          { opIndex, path: rawPath },
+        );
+      }
+      return raw as unknown as FullPatchOp;
+    case "remove":
+      return raw as unknown as FullPatchOp;
+    case "move":
+    case "copy": {
+      const fromVal = getOwnDataProperty(raw, "from");
+      if (typeof fromVal !== "string") {
+        throw new FullPatchError(
+          "InvalidPatchJson",
+          `op ${opIndex} ('${opVal}') requires string 'from' member`,
+          { opIndex, path: rawPath },
+        );
+      }
+      return raw as unknown as FullPatchOp;
+    }
   }
 }
 
@@ -986,6 +1106,10 @@ export class FullPatchEngine {
       traversalNodes: 0,
       arrayShifts: 0,
     };
+    if (!Array.isArray(ops)) {
+      this.lastStats = { ...txStats };
+      throw new FullPatchError("InvalidPatchJson", "ops must be an array");
+    }
     if (ops.length === 0) {
       this.lastStats = { ...txStats };
       return;
@@ -993,6 +1117,9 @@ export class FullPatchEngine {
     if (this.opsApplied + ops.length > this.limits.maxReplayOps) {
       this.lastStats = { ...txStats };
       throw new FullPatchError("MaxOpsExceeded");
+    }
+    for (let idx = 0; idx < ops.length; idx += 1) {
+      validateFullPatchOpShape(ops[idx], idx);
     }
     if (ops.length === 1) {
       try {
@@ -1028,22 +1155,27 @@ export class FullPatchEngine {
     recordUndo: boolean,
     txStats: MutableFullPatchStats,
   ): FullUndoEntry | null {
+    const validOp = validateFullPatchOpShape(op, opIndex);
     if (this.opsApplied + 1 > this.limits.maxReplayOps) {
       throw new FullPatchError("MaxOpsExceeded");
     }
-    switch (op.op) {
+    switch (validOp.op) {
       case "add":
-        return this.applyAddOrReplace(false, op.path, op.value, recordUndo, txStats);
+        return this.applyAddOrReplace(false, validOp.path, validOp.value, recordUndo, txStats);
       case "replace":
-        return this.applyAddOrReplace(true, op.path, op.value, recordUndo, txStats);
+        return this.applyAddOrReplace(true, validOp.path, validOp.value, recordUndo, txStats);
       case "remove":
-        return this.applyRemove(op.path, recordUndo, txStats);
+        return this.applyRemove(validOp.path, recordUndo, txStats);
       case "copy":
-        return this.applyCopy(op.from, op.path, recordUndo, txStats);
+        return this.applyCopy(validOp.from, validOp.path, recordUndo, txStats);
       case "move":
-        return this.applyMove(op.from, op.path, recordUndo, txStats);
+        return this.applyMove(validOp.from, validOp.path, recordUndo, txStats);
       case "test":
-        return this.applyTest(op.path, op.value, opIndex, recordUndo, txStats);
+        return this.applyTest(validOp.path, validOp.value, opIndex, recordUndo, txStats);
+      default:
+        throw new FullPatchError("InvalidPatchJson", `op ${opIndex} has unsupported op`, {
+          opIndex,
+        });
     }
   }
 
@@ -1897,6 +2029,7 @@ interface DigestNode {
   h1: bigint;
   h2: bigint;
   subtreeNodes: number;
+  canonicalBytes: number;
   children: DigestChildren;
 }
 
@@ -1925,6 +2058,7 @@ function buildDigestTable(
           h1: keys.forceZero ? 0n : mix64(keys.k1, 0n),
           h2: keys.forceZero ? 0n : mix64(keys.k2, 0n),
           subtreeNodes: 1,
+          canonicalBytes: 4,
           children: { kind: "leaf" },
         });
         childIds.push(id);
@@ -1936,6 +2070,7 @@ function buildDigestTable(
           h1: keys.forceZero ? 0n : mix64(keys.k1, tag),
           h2: keys.forceZero ? 0n : mix64(keys.k2, tag),
           subtreeNodes: 1,
+          canonicalBytes: val ? 4 : 5,
           children: { kind: "leaf" },
         });
         childIds.push(id);
@@ -1946,6 +2081,7 @@ function buildDigestTable(
           h1: keys.forceZero ? 0n : hashString64(mix64(keys.k1, 20n), val.lexeme),
           h2: keys.forceZero ? 0n : hashString64(mix64(keys.k2, 20n), val.lexeme),
           subtreeNodes: 1,
+          canonicalBytes: val.lexeme.length,
           children: { kind: "leaf" },
         });
         childIds.push(id);
@@ -1957,6 +2093,7 @@ function buildDigestTable(
           h1: keys.forceZero ? 0n : hashString64(mix64(keys.k1, 21n), canon),
           h2: keys.forceZero ? 0n : hashString64(mix64(keys.k2, 21n), canon),
           subtreeNodes: 1,
+          canonicalBytes: canon.length,
           children: { kind: "leaf" },
         });
         childIds.push(id);
@@ -1967,6 +2104,7 @@ function buildDigestTable(
           h1: keys.forceZero ? 0n : hashString64(mix64(keys.k1, 3n), val),
           h2: keys.forceZero ? 0n : hashString64(mix64(keys.k2, 3n), val),
           subtreeNodes: 1,
+          canonicalBytes: 2 + jsonEscapedContentUtf8Len(val),
           children: { kind: "leaf" },
         });
         childIds.push(id);
@@ -1981,6 +2119,7 @@ function buildDigestTable(
           h1: 0n,
           h2: 0n,
           subtreeNodes: 1,
+          canonicalBytes: 2,
           children: { kind: "array", items: [] },
         });
         stack.push({ kind: "finish-array", id, len: val.length });
@@ -1999,6 +2138,7 @@ function buildDigestTable(
           h1: 0n,
           h2: 0n,
           subtreeNodes: 1,
+          canonicalBytes: 2,
           children: { kind: "object", entries: [] },
         });
         stack.push({ kind: "finish-object", id, keys: sortedKeys });
@@ -2012,11 +2152,13 @@ function buildDigestTable(
       const start = childIds.length - step.len;
       const items = childIds.splice(start, step.len);
       let totalNodes = 1;
+      let canonicalBytes = 2 + (items.length > 1 ? items.length - 1 : 0);
       let h1 = keys.forceZero ? 0n : mix64(mix64(keys.k1, 4n), BigInt(items.length));
       let h2 = keys.forceZero ? 0n : mix64(mix64(keys.k2, 4n), BigInt(items.length));
       for (let i = 0; i < items.length; i += 1) {
         const cn = nodes[items[i]!]!;
         totalNodes += cn.subtreeNodes;
+        canonicalBytes += cn.canonicalBytes;
         if (!keys.forceZero) {
           h1 = mix64(mix64(h1, cn.h1), BigInt(cn.subtreeNodes));
           h2 = mix64(mix64(h2, cn.h2), BigInt(cn.subtreeNodes));
@@ -2026,6 +2168,7 @@ function buildDigestTable(
       node.h1 = h1;
       node.h2 = h2;
       node.subtreeNodes = totalNodes;
+      node.canonicalBytes = canonicalBytes;
       node.children = { kind: "array", items };
       childIds.push(step.id);
     } else {
@@ -2033,6 +2176,7 @@ function buildDigestTable(
       const ids = childIds.splice(start, step.keys.length);
       const entries: Array<{ readonly key: string; readonly id: number }> = [];
       let totalNodes = 1;
+      let canonicalBytes = 2 + (step.keys.length > 1 ? step.keys.length - 1 : 0);
       let h1 = keys.forceZero ? 0n : mix64(mix64(keys.k1, 5n), BigInt(step.keys.length));
       let h2 = keys.forceZero ? 0n : mix64(mix64(keys.k2, 5n), BigInt(step.keys.length));
       for (let i = 0; i < step.keys.length; i += 1) {
@@ -2040,6 +2184,7 @@ function buildDigestTable(
         const cid = ids[i]!;
         const cn = nodes[cid]!;
         totalNodes += cn.subtreeNodes;
+        canonicalBytes += 3 + jsonEscapedContentUtf8Len(k) + cn.canonicalBytes;
         entries.push({ key: k, id: cid });
         if (!keys.forceZero) {
           h1 = mix64(mix64(hashString64(h1, k), cn.h1), BigInt(cn.subtreeNodes));
@@ -2050,6 +2195,7 @@ function buildDigestTable(
       node.h1 = h1;
       node.h2 = h2;
       node.subtreeNodes = totalNodes;
+      node.canonicalBytes = canonicalBytes;
       node.children = { kind: "object", entries };
       childIds.push(step.id);
     }
@@ -2182,6 +2328,8 @@ export interface DiffOptions {
   maxDepth?: number | undefined;
   maxOps?: number | undefined;
   emitTestGuards?: boolean | undefined;
+  /** Cumulative canonical JSON output-byte cap across emitted ops (default 256 MiB). */
+  maxOutputBytes?: number | undefined;
 }
 
 export interface DiffStats {
@@ -2195,8 +2343,41 @@ export interface BidirectionalPatch {
   readonly inverse: FullPatchOp[];
 }
 
-export function serializeBidirectionalPatch(patch: BidirectionalPatch): string {
-  return `{"forward":${serializeFullPatchOps(patch.forward)},"inverse":${serializeFullPatchOps(patch.inverse)}}`;
+export function serializeBidirectionalPatch(
+  patch: BidirectionalPatch,
+  maxOutputBytes: number = DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+): string {
+  const cap = validateNonNegSafeInt(
+    maxOutputBytes,
+    "maxOutputBytes",
+    DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+  );
+  let totalBytes = 27; // {"forward":[],"inverse":[]}
+  if (totalBytes > cap) {
+    throw new FullPatchError("MaxOutputBytesExceeded");
+  }
+  for (let i = 0; i < patch.forward.length; i += 1) {
+    totalBytes += (i > 0 ? 1 : 0) + estimateFullPatchOpWireBytes(patch.forward[i]!);
+    if (totalBytes > cap) {
+      throw new FullPatchError("MaxOutputBytesExceeded");
+    }
+  }
+  for (let i = 0; i < patch.inverse.length; i += 1) {
+    totalBytes += (i > 0 ? 1 : 0) + estimateFullPatchOpWireBytes(patch.inverse[i]!);
+    if (totalBytes > cap) {
+      throw new FullPatchError("MaxOutputBytesExceeded");
+    }
+  }
+  try {
+    const fwd = serializeFullPatchOps(patch.forward, cap);
+    const inv = serializeFullPatchOps(patch.inverse, cap);
+    return `{"forward":${fwd},"inverse":${inv}}`;
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new FullPatchError("MaxOutputBytesExceeded", err.message);
+    }
+    throw err;
+  }
 }
 
 function escapeRfc6901Segment(key: string): string {
@@ -2204,6 +2385,45 @@ function escapeRfc6901Segment(key: string): string {
     return key;
   }
   return key.replace(/~/g, "~0").replace(/\//g, "~1");
+}
+
+function rfc6901AndJsonEscapedKeySegUtf8Len(key: string): number {
+  let len = 1; // leading '/'
+  for (let i = 0; i < key.length; ) {
+    const cp = key.codePointAt(i)!;
+    if (cp === 0x7e || cp === 0x2f) {
+      len += 2;
+    } else if (
+      cp === 0x22 ||
+      cp === 0x5c ||
+      cp === 0x08 ||
+      cp === 0x0c ||
+      cp === 0x0a ||
+      cp === 0x0d ||
+      cp === 0x09
+    ) {
+      len += 2;
+    } else if (cp <= 0x1f) {
+      len += 6;
+    } else if (cp <= 0x7f) {
+      len += 1;
+    } else if (cp <= 0x7ff) {
+      len += 2;
+    } else if (cp <= 0xffff) {
+      len += 3;
+    } else {
+      len += 4;
+    }
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return len;
+}
+
+function asciiIndexSegLen(idx: number): number {
+  if (idx < 10) return 2;
+  if (idx < 100) return 3;
+  if (idx < 1000) return 4;
+  return 1 + String(idx).length;
 }
 
 function childKeyPointer(parent: string, key: string): string {
@@ -2265,8 +2485,13 @@ function diffCore(
   buildInverse: boolean,
   keys: KeyedDigestKeys,
 ): { readonly patch: BidirectionalPatch; readonly stats: DiffStats } {
-  const maxDepth = opts?.maxDepth ?? 256;
-  const maxOps = opts?.maxOps ?? 1_000_000;
+  const maxDepth = validateNonNegSafeInt(opts?.maxDepth, "maxDepth", 256);
+  const maxOps = validateNonNegSafeInt(opts?.maxOps, "maxOps", 1_000_000);
+  const maxOutputBytes = validateNonNegSafeInt(
+    opts?.maxOutputBytes,
+    "maxOutputBytes",
+    DEFAULT_DIFF_MAX_OUTPUT_BYTES,
+  );
   const emitTestGuards = opts?.emitTestGuards ?? false;
 
   const fromTbl = buildDigestTable(from, maxDepth, keys);
@@ -2277,72 +2502,170 @@ function diffCore(
   const visitsRef = { count: fromNodes.length + toNodes.length };
   const verifier = new PairVerifier(fromNodes, toNodes);
 
+  let outputBytes = buildInverse ? 27 : 2;
+  if (outputBytes > maxOutputBytes) {
+    throw new FullPatchError("MaxOutputBytesExceeded");
+  }
+
   const forward: FullPatchOp[] = [];
   const inverseGroups: FullPatchOp[][] = [];
   let inverseOpCount = 0;
 
-  const pushForward = (op: FullPatchOp): void => {
-    if (forward.length >= maxOps) {
-      throw new FullPatchError("MaxOpsExceeded");
-    }
-    forward.push(op);
-  };
-
-  const pushInverseGroup = (group: FullPatchOp[]): void => {
-    if (inverseOpCount + group.length > maxOps) {
-      throw new FullPatchError("MaxOpsExceeded");
-    }
-    inverseOpCount += group.length;
-    inverseGroups.push(group);
-  };
+  type PathSeg =
+    | { readonly kind: "root" }
+    | { readonly kind: "key"; readonly key: string }
+    | { readonly kind: "index"; readonly index: number };
 
   type DiffTask =
-    | { readonly kind: "compare"; readonly ptr: string; readonly u: number; readonly v: number }
-    | { readonly kind: "add"; readonly ptr: string; readonly newVal: JsonValue }
-    | { readonly kind: "remove"; readonly ptr: string; readonly oldVal: JsonValue }
+    | { readonly kind: "pop-seg" }
+    | { readonly kind: "compare"; readonly seg: PathSeg; readonly u: number; readonly v: number }
+    | { readonly kind: "add"; readonly seg: PathSeg; readonly toId: number }
+    | { readonly kind: "remove"; readonly seg: PathSeg; readonly fromId: number }
     | {
         readonly kind: "replace";
-        readonly ptr: string;
-        readonly oldVal: JsonValue;
-        readonly newVal: JsonValue;
+        readonly seg: PathSeg;
+        readonly fromId: number;
+        readonly toId: number;
       };
 
+  const ptrStack: string[] = [""];
+  const escLenStack: number[] = [0];
+
+  const segEscLen = (seg: PathSeg): number => {
+    if (seg.kind === "root") return 0;
+    if (seg.kind === "key") return rfc6901AndJsonEscapedKeySegUtf8Len(seg.key);
+    return asciiIndexSegLen(seg.index);
+  };
+
+  const materializePtr = (seg: PathSeg): string => {
+    const base = ptrStack[ptrStack.length - 1]!;
+    if (seg.kind === "root") return base;
+    if (seg.kind === "key") return childKeyPointer(base, seg.key);
+    return childIndexPointer(base, seg.index);
+  };
+
+  const chargeOutput = (delta: number): void => {
+    const next = outputBytes + delta;
+    if (next > maxOutputBytes || !Number.isSafeInteger(next)) {
+      throw new FullPatchError("MaxOutputBytesExceeded");
+    }
+    outputBytes = next;
+  };
+
   const worklist: DiffTask[] = [
-    { kind: "compare", ptr: "", u: fromTbl.rootId, v: toTbl.rootId },
+    { kind: "compare", seg: { kind: "root" }, u: fromTbl.rootId, v: toTbl.rootId },
   ];
 
   while (worklist.length > 0) {
     const task = worklist.pop()!;
+    if (task.kind === "pop-seg") {
+      ptrStack.pop();
+      escLenStack.pop();
+      continue;
+    }
+    const baseEscLen = escLenStack[escLenStack.length - 1]!;
     if (task.kind === "add") {
+      const invDeltaOps = buildInverse ? (emitTestGuards ? 2 : 1) : 0;
+      if (buildInverse && inverseOpCount + invDeltaOps > maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
+      }
+      if (forward.length >= maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
+      }
+      const escPath = baseEscLen + segEscLen(task.seg);
+      const newNode = toNodes[task.toId]!;
+      const newBytes = newNode.canonicalBytes;
+      let totalDelta = (forward.length > 0 ? 1 : 0) + 31 + escPath + newBytes;
+      if (buildInverse) {
+        const invRm = 25 + escPath;
+        const leadComma = inverseOpCount > 0 ? 1 : 0;
+        totalDelta += emitTestGuards
+          ? leadComma + (32 + escPath + newBytes) + 1 + invRm
+          : leadComma + invRm;
+      }
+      chargeOutput(totalDelta);
+
+      const ptr = materializePtr(task.seg);
       if (buildInverse) {
         const inv: FullPatchOp[] = [];
         if (emitTestGuards) {
-          inv.push({ op: "test", path: task.ptr, value: cloneJsonValue(task.newVal) });
+          inv.push({ op: "test", path: ptr, value: cloneJsonValue(newNode.value) });
         }
-        inv.push({ op: "remove", path: task.ptr });
-        pushInverseGroup(inv);
+        inv.push({ op: "remove", path: ptr });
+        inverseOpCount += inv.length;
+        inverseGroups.push(inv);
       }
-      pushForward({ op: "add", path: task.ptr, value: cloneJsonValue(task.newVal) });
+      forward.push({ op: "add", path: ptr, value: cloneJsonValue(newNode.value) });
     } else if (task.kind === "remove") {
-      if (emitTestGuards) {
-        pushForward({ op: "test", path: task.ptr, value: cloneJsonValue(task.oldVal) });
+      const fwdDeltaOps = emitTestGuards ? 2 : 1;
+      if (forward.length + fwdDeltaOps > maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
       }
-      pushForward({ op: "remove", path: task.ptr });
+      if (buildInverse && inverseOpCount >= maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
+      }
+      const escPath = baseEscLen + segEscLen(task.seg);
+      const oldNode = fromNodes[task.fromId]!;
+      const oldBytes = oldNode.canonicalBytes;
+      const fwdRm = 25 + escPath;
+      const fwdLead = forward.length > 0 ? 1 : 0;
+      let totalDelta = emitTestGuards
+        ? fwdLead + (32 + escPath + oldBytes) + 1 + fwdRm
+        : fwdLead + fwdRm;
       if (buildInverse) {
-        pushInverseGroup([{ op: "add", path: task.ptr, value: cloneJsonValue(task.oldVal) }]);
+        totalDelta += (inverseOpCount > 0 ? 1 : 0) + 31 + escPath + oldBytes;
+      }
+      chargeOutput(totalDelta);
+
+      const ptr = materializePtr(task.seg);
+      if (emitTestGuards) {
+        forward.push({ op: "test", path: ptr, value: cloneJsonValue(oldNode.value) });
+      }
+      forward.push({ op: "remove", path: ptr });
+      if (buildInverse) {
+        inverseOpCount += 1;
+        inverseGroups.push([{ op: "add", path: ptr, value: cloneJsonValue(oldNode.value) }]);
       }
     } else if (task.kind === "replace") {
-      if (emitTestGuards) {
-        pushForward({ op: "test", path: task.ptr, value: cloneJsonValue(task.oldVal) });
+      const deltaOps = emitTestGuards ? 2 : 1;
+      if (forward.length + deltaOps > maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
       }
-      pushForward({ op: "replace", path: task.ptr, value: cloneJsonValue(task.newVal) });
+      if (buildInverse && inverseOpCount + deltaOps > maxOps) {
+        throw new FullPatchError("MaxOpsExceeded");
+      }
+      const escPath = baseEscLen + segEscLen(task.seg);
+      const oldNode = fromNodes[task.fromId]!;
+      const newNode = toNodes[task.toId]!;
+      const oldBytes = oldNode.canonicalBytes;
+      const newBytes = newNode.canonicalBytes;
+      const fwdRep = 35 + escPath + newBytes;
+      const fwdLead = forward.length > 0 ? 1 : 0;
+      let totalDelta = emitTestGuards
+        ? fwdLead + (32 + escPath + oldBytes) + 1 + fwdRep
+        : fwdLead + fwdRep;
+      if (buildInverse) {
+        const invRep = 35 + escPath + oldBytes;
+        const invLead = inverseOpCount > 0 ? 1 : 0;
+        totalDelta += emitTestGuards
+          ? invLead + (32 + escPath + newBytes) + 1 + invRep
+          : invLead + invRep;
+      }
+      chargeOutput(totalDelta);
+
+      const ptr = materializePtr(task.seg);
+      if (emitTestGuards) {
+        forward.push({ op: "test", path: ptr, value: cloneJsonValue(oldNode.value) });
+      }
+      forward.push({ op: "replace", path: ptr, value: cloneJsonValue(newNode.value) });
       if (buildInverse) {
         const inv: FullPatchOp[] = [];
         if (emitTestGuards) {
-          inv.push({ op: "test", path: task.ptr, value: cloneJsonValue(task.newVal) });
+          inv.push({ op: "test", path: ptr, value: cloneJsonValue(newNode.value) });
         }
-        inv.push({ op: "replace", path: task.ptr, value: cloneJsonValue(task.oldVal) });
-        pushInverseGroup(inv);
+        inv.push({ op: "replace", path: ptr, value: cloneJsonValue(oldNode.value) });
+        inverseOpCount += inv.length;
+        inverseGroups.push(inv);
       }
     } else {
       visitsRef.count += 1;
@@ -2352,6 +2675,11 @@ function diffCore(
       const nu = fromNodes[task.u]!;
       const nv = toNodes[task.v]!;
       if (nu.children.kind === "object" && nv.children.kind === "object") {
+        if (task.seg.kind !== "root") {
+          worklist.push({ kind: "pop-seg" });
+          ptrStack.push(materializePtr(task.seg));
+          escLenStack.push(baseEscLen + segEscLen(task.seg));
+        }
         const cu = nu.children.entries;
         const cv = nv.children.entries;
         const subTasks: DiffTask[] = [];
@@ -2365,21 +2693,21 @@ function diffCore(
             if (cmp < 0) {
               subTasks.push({
                 kind: "remove",
-                ptr: childKeyPointer(task.ptr, eu.key),
-                oldVal: fromNodes[eu.id]!.value,
+                seg: { kind: "key", key: eu.key },
+                fromId: eu.id,
               });
               iu += 1;
             } else if (cmp > 0) {
               subTasks.push({
                 kind: "add",
-                ptr: childKeyPointer(task.ptr, ev.key),
-                newVal: toNodes[ev.id]!.value,
+                seg: { kind: "key", key: ev.key },
+                toId: ev.id,
               });
               iv += 1;
             } else {
               subTasks.push({
                 kind: "compare",
-                ptr: childKeyPointer(task.ptr, eu.key),
+                seg: { kind: "key", key: eu.key },
                 u: eu.id,
                 v: ev.id,
               });
@@ -2390,16 +2718,16 @@ function diffCore(
             const eu = cu[iu]!;
             subTasks.push({
               kind: "remove",
-              ptr: childKeyPointer(task.ptr, eu.key),
-              oldVal: fromNodes[eu.id]!.value,
+              seg: { kind: "key", key: eu.key },
+              fromId: eu.id,
             });
             iu += 1;
           } else {
             const ev = cv[iv]!;
             subTasks.push({
               kind: "add",
-              ptr: childKeyPointer(task.ptr, ev.key),
-              newVal: toNodes[ev.id]!.value,
+              seg: { kind: "key", key: ev.key },
+              toId: ev.id,
             });
             iv += 1;
           }
@@ -2408,6 +2736,11 @@ function diffCore(
           worklist.push(subTasks[i]!);
         }
       } else if (nu.children.kind === "array" && nv.children.kind === "array") {
+        if (task.seg.kind !== "root") {
+          worklist.push({ kind: "pop-seg" });
+          ptrStack.push(materializePtr(task.seg));
+          escLenStack.push(baseEscLen + segEscLen(task.seg));
+        }
         const cu = nu.children.items;
         const cv = nv.children.items;
         const n = cu.length;
@@ -2438,7 +2771,7 @@ function diffCore(
           const idx = prefix + off;
           subTasks.push({
             kind: "compare",
-            ptr: childIndexPointer(task.ptr, idx),
+            seg: { kind: "index", index: idx },
             u: cu[idx]!,
             v: cv[idx]!,
           });
@@ -2447,16 +2780,16 @@ function diffCore(
           const idx = prefix + off;
           subTasks.push({
             kind: "remove",
-            ptr: childIndexPointer(task.ptr, idx),
-            oldVal: fromNodes[cu[idx]!]!.value,
+            seg: { kind: "index", index: idx },
+            fromId: cu[idx]!,
           });
         }
         for (let off = overlap; off < toMid; off += 1) {
           const idx = prefix + off;
           subTasks.push({
             kind: "add",
-            ptr: childIndexPointer(task.ptr, idx),
-            newVal: toNodes[cv[idx]!]!.value,
+            seg: { kind: "index", index: idx },
+            toId: cv[idx]!,
           });
         }
         for (let i = subTasks.length - 1; i >= 0; i -= 1) {
@@ -2465,9 +2798,9 @@ function diffCore(
       } else {
         worklist.push({
           kind: "replace",
-          ptr: task.ptr,
-          oldVal: nu.value,
-          newVal: nv.value,
+          seg: task.seg,
+          fromId: task.u,
+          toId: task.v,
         });
       }
     }

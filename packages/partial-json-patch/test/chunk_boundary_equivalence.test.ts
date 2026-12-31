@@ -12,6 +12,8 @@ import {
   SchemaToolCallPatcher,
   SseEnvelopeConfig,
   SseJsonPatcher,
+  closeSyntactic,
+  closeSyntacticOutcome,
   serializeCanonicalJson,
   serializeSchemaEvent,
   type PartialParserConfig,
@@ -144,6 +146,13 @@ describe("Strict UTF-16 streaming & 1-byte / 1-code-unit chunk-boundary equivale
         expected_line: number;
         expected_column: number;
       }>;
+      close_syntactic_vectors: Array<{
+        name: string;
+        input: string;
+        expected_complete: boolean;
+        expected_state: "pending" | "value";
+        expected_canonical_json: string | null;
+      }>;
     };
 
     // 1. Valid UTF-16 vectors (Theorem 5).
@@ -271,6 +280,32 @@ describe("Strict UTF-16 streaming & 1-byte / 1-code-unit chunk-boundary equivale
         }
         assert.ok(caught instanceof ParseError, `${vec.name} stride ${stride}`);
         assert.deepEqual(errTuple(caught), expected, `${vec.name} stride ${stride}`);
+      }
+    }
+
+    // 5. Syntactic closure vectors including complete bare root scalars (string and bytes).
+    for (const vec of golden.close_syntactic_vectors) {
+      const outcomeStr = closeSyntacticOutcome(vec.input);
+      const outcomeBytes = closeSyntacticOutcome(Buffer.from(vec.input, "utf8"));
+      assert.equal(outcomeStr.complete, vec.expected_complete, `${vec.name} str complete`);
+      assert.equal(outcomeBytes.complete, vec.expected_complete, `${vec.name} bytes complete`);
+
+      const snapStr = closeSyntactic(vec.input);
+      const snapBytes = closeSyntactic(Buffer.from(vec.input, "utf8"));
+      assert.equal(snapStr.root.kind, vec.expected_state, `${vec.name} str state`);
+      assert.equal(snapBytes.root.kind, vec.expected_state, `${vec.name} bytes state`);
+      if (vec.expected_state === "value") {
+        assert.ok(snapStr.root.kind === "value" && snapBytes.root.kind === "value");
+        assert.equal(
+          serializeCanonicalJson(snapStr.root.value),
+          vec.expected_canonical_json,
+          `${vec.name} str canonical JSON`,
+        );
+        assert.equal(
+          serializeCanonicalJson(snapBytes.root.value),
+          vec.expected_canonical_json,
+          `${vec.name} bytes canonical JSON`,
+        );
       }
     }
   });

@@ -326,6 +326,37 @@ fn golden_utf16_surrogates_caps_mixed_collisions_and_theorem6_divergence() {
             }
         }
     }
+
+    // 5. Syntactic closure vectors including complete bare root scalars.
+    for vec in golden["close_syntactic_vectors"].as_array().unwrap() {
+        let name = vec["name"].as_str().unwrap();
+        let input = vec["input"].as_str().unwrap();
+        let expected_complete = vec["expected_complete"].as_bool().unwrap();
+        let expected_state = vec["expected_state"].as_str().unwrap();
+        let outcome = close_syntactic_reader(input.as_bytes(), ParserConfig::default())
+            .unwrap_or_else(|e| panic!("{name}: close_syntactic_reader failed: {e}"));
+        assert_eq!(outcome.complete, expected_complete, "{name} complete");
+        let snap = close_syntactic(input.as_bytes(), ParserConfig::default())
+            .unwrap_or_else(|e| panic!("{name}: close_syntactic failed: {e}"));
+        assert_eq!(snap, outcome.snapshot, "{name} snapshot parity");
+        match expected_state {
+            "pending" => assert!(
+                matches!(snap.root, ProvisionalRoot::Pending),
+                "{name} pending"
+            ),
+            "value" => {
+                let ProvisionalRoot::Value(v) = snap.root else {
+                    panic!("{name}: expected Value root");
+                };
+                assert_eq!(
+                    v.to_canonical_json(),
+                    vec["expected_canonical_json"].as_str().unwrap(),
+                    "{name} canonical JSON"
+                );
+            }
+            other => panic!("unknown expected_state {other}"),
+        }
+    }
 }
 
 #[test]

@@ -220,6 +220,143 @@
         "{\"kind\":\"field_completed\",\"pointer\":\"/huge\",\"value\":1e400}",
         "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"big\":9007199254740993,\"huge\":1e400}}"
       ]
+    },
+    {
+      "name": "pruned_any_of_mid_string_suppresses_defaults",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"tag\":{\"type\":\"string\",\"maxLength\":3},\"opt\":{\"type\":\"string\",\"default\":\"from_a\"}},\"required\":[\"kind\",\"tag\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"},\"tag\":{\"type\":\"string\",\"maxLength\":10},\"opt\":{\"type\":\"string\",\"default\":\"from_b\"}},\"required\":[\"kind\",\"tag\"],\"additionalProperties\":false}]}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"kind\":\"a\",\"tag\":\"abcdef",
+        "\"}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"kind\":\"a\",\"tag\":\"abcdef\"},\"filled_defaults\":[],\"missing_required\":[],\"completed_pointers\":[\"/kind\"]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/kind\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/kind\",\"delta\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/kind\",\"value\":\"a\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/tag\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/tag\",\"delta\":\"abcdef\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/tag\",\"value\":\"abcdef\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"kind\":\"a\",\"tag\":\"abcdef\"}}"
+      ]
+    },
+    {
+      "name": "failed_object_mid_string_suppresses_defaults",
+      "schema": "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":3},\"role\":{\"type\":\"string\",\"default\":\"guest\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"name\":\"abcdef",
+        "\"}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"name\":\"abcdef\"},\"filled_defaults\":[],\"missing_required\":[],\"completed_pointers\":[]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/name\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/name\",\"delta\":\"abcdef\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"/name\",\"code\":\"StringTooLong\",\"detail\":\"string length 6 > maxLength 3\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/name\",\"value\":\"abcdef\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"name\":\"abcdef\"}}"
+      ]
+    },
+    {
+      "name": "failed_required_array_diagnostic_collect",
+      "schema": "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"extra\":{\"type\":\"string\",\"default\":\"x\"}},\"required\":[\"tags\"],\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"tags\":[1]",
+        "}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"tags\":[1]},\"filled_defaults\":[],\"missing_required\":[],\"completed_pointers\":[\"/tags\",\"/tags/0\"]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/tags\",\"value_kind\":\"array\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/tags/0\",\"value\":1}",
+        "{\"kind\":\"violation\",\"pointer\":\"/tags/0\",\"code\":\"TypeMismatch\",\"detail\":\"expected string, got number\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/tags\",\"value\":[1]}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"tags\":[1]}}"
+      ]
+    }
+  ],
+  "retention_independent_vectors": [
+    {
+      "name": "oversized_enum_string_1_1mib_strict_default",
+      "schema": "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"read\",\"list\"]}},\"required\":[\"op\"],\"additionalProperties\":false}",
+      "payload_prefix": "{\"op\":\"",
+      "repeat_char": "x",
+      "repeat_count": 1100000,
+      "payload_suffix": "\"}",
+      "retain_completed_values": true,
+      "max_tracked_value_bytes": 1048576,
+      "test_one_byte_chunks": false,
+      "expected_strict_error": "EnumMismatch",
+      "expected_pointer": "/op"
+    },
+    {
+      "name": "small_tracked_cap_enum_delete_all",
+      "schema": "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"read\",\"list\"]}},\"required\":[\"op\"],\"additionalProperties\":false}",
+      "payload_prefix": "{\"op\":\"delete_all\"}",
+      "repeat_char": "",
+      "repeat_count": 0,
+      "payload_suffix": "",
+      "retain_completed_values": true,
+      "max_tracked_value_bytes": 8,
+      "test_one_byte_chunks": true,
+      "expected_strict_error": "EnumMismatch",
+      "expected_pointer": "/op"
+    },
+    {
+      "name": "const_object_without_retention_mismatch",
+      "schema": "{\"type\":\"object\",\"properties\":{\"cfg\":{\"const\":{\"safe\":true}}},\"required\":[\"cfg\"],\"additionalProperties\":false}",
+      "payload_prefix": "{\"cfg\":{\"safe\":false}}",
+      "repeat_char": "",
+      "repeat_count": 0,
+      "payload_suffix": "",
+      "retain_completed_values": false,
+      "max_tracked_value_bytes": 1048576,
+      "test_one_byte_chunks": true,
+      "expected_strict_error": "ConstMismatch",
+      "expected_pointer": "/cfg"
+    },
+    {
+      "name": "positive_control_enum_string_small_cap",
+      "schema": "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"read\",\"list\"]}},\"required\":[\"op\"],\"additionalProperties\":false}",
+      "payload_prefix": "{\"op\":\"read\"}",
+      "repeat_char": "",
+      "repeat_count": 0,
+      "payload_suffix": "",
+      "retain_completed_values": true,
+      "max_tracked_value_bytes": 4,
+      "test_one_byte_chunks": true,
+      "expect_required_ready": true
+    },
+    {
+      "name": "positive_control_const_object_without_retention",
+      "schema": "{\"type\":\"object\",\"properties\":{\"cfg\":{\"const\":{\"safe\":true}}},\"required\":[\"cfg\"],\"additionalProperties\":false}",
+      "payload_prefix": "{\"cfg\":{\"safe\":true}}",
+      "repeat_char": "",
+      "repeat_count": 0,
+      "payload_suffix": "",
+      "retain_completed_values": false,
+      "max_tracked_value_bytes": 1048576,
+      "test_one_byte_chunks": true,
+      "expect_required_ready": true
     }
   ],
   "invalid_schemas": [

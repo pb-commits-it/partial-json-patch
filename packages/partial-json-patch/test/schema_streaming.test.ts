@@ -32,6 +32,20 @@ describe("Schema-guided streaming tool-call validation & in-flight-aware default
         expected_strict_error?: string;
         expected_events: string[];
       }>;
+      retention_independent_vectors: Array<{
+        name: string;
+        schema: string;
+        payload_prefix: string;
+        repeat_char: string;
+        repeat_count: number;
+        payload_suffix: string;
+        retain_completed_values: boolean;
+        max_tracked_value_bytes: number;
+        test_one_byte_chunks: boolean;
+        expected_strict_error?: string;
+        expected_pointer?: string;
+        expect_required_ready?: boolean;
+      }>;
       invalid_schemas: Array<{ name: string; schema: string }>;
     };
 
@@ -113,6 +127,80 @@ describe("Schema-guided streaming tool-call validation & in-flight-aware default
         );
       } else {
         assert.equal(strictErr, null, `${vec.name}: unexpected strict error`);
+      }
+    }
+
+    for (const vec of golden.retention_independent_vectors) {
+      const spec = SchemaSpec.fromJsonBytes(vec.schema);
+      const payload =
+        vec.payload_prefix + vec.repeat_char.repeat(vec.repeat_count) + vec.payload_suffix;
+      const payloadBytes = Buffer.from(payload, "utf8");
+      const strides = vec.test_one_byte_chunks ? [0, 1] : [0];
+
+      for (const stride of strides) {
+        const patcher = new SchemaToolCallPatcher(
+          spec,
+          {
+            outputMode: "events-only",
+            stringEmitMode: { kind: "every-chunk" },
+            duplicateKeyPolicy: "reject-duplicate",
+            numberMode: "raw-lexeme",
+            retainDocumentTree: false,
+            allowUtf8Bom: false,
+          },
+          {
+            validationMode: "strict-fail-closed",
+            retainCompletedValues: vec.retain_completed_values,
+            maxTrackedValueBytes: vec.max_tracked_value_bytes,
+          },
+        );
+
+        const events: SchemaEvent[] = [];
+        let caught: SchemaError | null = null;
+        try {
+          if (stride === 0) {
+            events.push(...patcher.push(payloadBytes).schemaEvents);
+          } else {
+            for (let i = 0; i < payloadBytes.length; i += stride) {
+              events.push(...patcher.push(payloadBytes.subarray(i, i + stride)).schemaEvents);
+            }
+          }
+          events.push(...patcher.finish().schemaEvents);
+        } catch (err) {
+          assert.ok(
+            err instanceof SchemaError,
+            `${vec.name} stride ${stride}: expected SchemaError, got ${String(err)}`,
+          );
+          caught = err;
+          if (err.partialEvents !== undefined) {
+            events.push(...err.partialEvents);
+          }
+        }
+
+        if (vec.expected_strict_error !== undefined) {
+          assert.ok(caught !== null, `${vec.name} stride ${stride}: expected strict error`);
+          assert.equal(caught.code, vec.expected_strict_error, `${vec.name} stride ${stride}`);
+          if (vec.expected_pointer !== undefined) {
+            assert.equal(
+              caught.violation?.pointer,
+              vec.expected_pointer,
+              `${vec.name} stride ${stride}`,
+            );
+          }
+          assert.equal(
+            events.some((e) => e.kind === "required_fields_ready"),
+            false,
+            `${vec.name} stride ${stride}: required_fields_ready must not fire on mismatch`,
+          );
+        } else {
+          assert.equal(caught, null, `${vec.name} stride ${stride}: unexpected error`);
+          if (vec.expect_required_ready) {
+            assert.ok(
+              events.some((e) => e.kind === "required_fields_ready"),
+              `${vec.name} stride ${stride}: expected required_fields_ready`,
+            );
+          }
+        }
       }
     }
 
@@ -207,6 +295,74 @@ describe("Schema-guided streaming tool-call validation & in-flight-aware default
     assert.throws(
       () => failPatcher.pushText(payload),
       (e: unknown) => e instanceof SchemaError && e.code === "RetainedValueBudgetExceeded",
+    );
+  });
+
+  it("stays linear and fast on >= 17,000-char pointer prefixes with thousands of elements", () => {
+    const spec = SchemaSpec.fromJsonBytes("{}");
+    const longPrefixKey = "p".repeat(17_500);
+    const elemCount = 3_000;
+    const nums: string[] = new Array<string>(elemCount);
+    for (let i = 0; i < elemCount; i += 1) {
+      nums[i] = String(i);
+    }
+    const payload = `{"${longPrefixKey}":[${nums.join(",")}]}`;
+
+    const t0 = performance.now();
+    const patcher = new SchemaToolCallPatcher(
+      spec,
+      {
+        outputMode: "events-only",
+        stringEmitMode: { kind: "every-chunk" },
+        duplicateKeyPolicy: "reject-duplicate",
+        numberMode: "raw-lexeme",
+        retainDocumentTree: false,
+      },
+      {
+        retainCompletedValues: false,
+      },
+    );
+    patcher.pushText(payload);
+    patcher.finish();
+    const elapsedMs = performance.now() - t0;
+
+    assert.ok(
+      elapsedMs < 1_000,
+      `expected bounded linear time (<1000ms) for 17.5k-char pointer prefix x ${elemCount} elements, took ${elapsedMs.toFixed(1)}ms`,
+    );
+    const state = patcher.inFlightState();
+    assert.equal(state.completedCount, elemCount + 2);
+    assert.equal(state.completedPointersTruncated, true);
+    let totalPtrBytes = 0;
+    for (const p of state.completedPointers) {
+      totalPtrBytes += Buffer.byteLength(p, "utf8");
+    }
+    assert.ok(totalPtrBytes <= 65_536);
+
+    // Also verify hundreds of distinct >= 17,000-char sibling keys stay fast without hash collisions.
+    const keyBase = "q".repeat(17_000);
+    const members: string[] = [];
+    for (let i = 0; i < 300; i += 1) {
+      members.push(`"${keyBase}_${String(i).padStart(4, "0")}":${i}`);
+    }
+    const widePayload = `{${members.join(",")}}`;
+    const t1 = performance.now();
+    const widePatcher = new SchemaToolCallPatcher(
+      spec,
+      {
+        outputMode: "events-only",
+        duplicateKeyPolicy: "reject-duplicate",
+        numberMode: "raw-lexeme",
+        retainDocumentTree: false,
+      },
+      { retainCompletedValues: false },
+    );
+    widePatcher.pushText(widePayload);
+    widePatcher.finish();
+    const wideElapsedMs = performance.now() - t1;
+    assert.ok(
+      wideElapsedMs < 1_000,
+      `expected bounded linear time (<1000ms) for 300 x 17k-char sibling keys, took ${wideElapsedMs.toFixed(1)}ms`,
     );
   });
 });

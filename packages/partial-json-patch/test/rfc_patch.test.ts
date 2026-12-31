@@ -485,4 +485,55 @@ describe("Full RFC 6902 patch/diff, CanonicalDecimal & RFC 7396 merge patch", ()
       serializeCanonicalJson(deepTo),
     );
   });
+
+  it("rejects unknown or ill-shaped ops before any mutation with typed InvalidPatchJson", () => {
+    // 1. Single unknown op via applyOp (with or without path) throws InvalidPatchJson without mutating.
+    const eng1 = new FullPatchEngine({ a: 1 });
+    assert.throws(
+      () => eng1.applyOp({ op: "bogus" } as unknown as FullPatchOp),
+      (err: unknown) => err instanceof FullPatchError && err.code === "InvalidPatchJson",
+    );
+    assert.equal(serializeCanonicalJson(eng1.document), '{"a":1}');
+    assert.equal(eng1.appliedCount, 0);
+
+    assert.throws(
+      () => eng1.applyOp({ op: "bogus", path: "/a" } as unknown as FullPatchOp),
+      (err: unknown) => err instanceof FullPatchError && err.code === "InvalidPatchJson",
+    );
+    assert.equal(serializeCanonicalJson(eng1.document), '{"a":1}');
+    assert.equal(eng1.appliedCount, 0);
+
+    // 2. Multi-op batch with valid op, unknown op, and failing test rejects before any mutation.
+    const eng2 = new FullPatchEngine({ keep: true });
+    assert.throws(
+      () =>
+        eng2.applyOps([
+          { op: "add", path: "/a", value: 1 },
+          { op: "bogus", path: "/b" } as unknown as FullPatchOp,
+          { op: "test", path: "/a", value: 2 },
+        ]),
+      (err: unknown) => err instanceof FullPatchError && err.code === "InvalidPatchJson",
+    );
+    assert.equal(serializeCanonicalJson(eng2.document), '{"keep":true}');
+    assert.equal(eng2.appliedCount, 0);
+
+    // 3. Ill-shaped ops (missing value/from, non-string path, non-object op) reject cleanly.
+    const badOps: unknown[] = [
+      null,
+      { op: "add", path: "/x" },
+      { op: "replace", path: "/x" },
+      { op: "test", path: "/x" },
+      { op: "copy", path: "/x" },
+      { op: "move", path: "/x" },
+      { op: "remove", path: 123 },
+    ];
+    for (const bad of badOps) {
+      assert.throws(
+        () => eng2.applyOp(bad as FullPatchOp),
+        (err: unknown) => err instanceof FullPatchError && err.code === "InvalidPatchJson",
+      );
+      assert.equal(serializeCanonicalJson(eng2.document), '{"keep":true}');
+      assert.equal(eng2.appliedCount, 0);
+    }
+  });
 });

@@ -282,20 +282,24 @@ fn cli_stream_schema_defaults_rejection_oversized_event_and_sse_mode_b() {
         .unwrap()
         .contains("DuplicateObjectKey"));
 
-    // 2. Explicit `--duplicate-keys last-wins` with `--schema` exits 2 BEFORE opening files.
-    let (rc_lw, out_lw, _) = run_pjp(
+    // 2. Explicit `--duplicate-keys last-wins` with `--schema` exits 2 even on an existing valid input file.
+    let valid_doc = tmp.write("valid_doc.json", br#"{"q":"ok"}"#);
+    let (rc_lw, out_lw, err_lw) = run_pjp(
         &[
             "stream",
             "--schema",
             schema_s,
             "--duplicate-keys",
             "last-wins",
-            "nonexistent_input_file.json",
+            valid_doc.to_str().unwrap(),
         ],
         b"",
     );
     assert_eq!(rc_lw, 2);
     assert!(out_lw.is_empty());
+    assert!(String::from_utf8(err_lw)
+        .unwrap()
+        .contains("--duplicate-keys last-wins"));
 
     // 3. Oversized SchemaEvent flushes prior complete lines, writes ZERO bytes of the oversized
     //    line, emits MaxLineBytesExceeded to stderr, and exits 4.
@@ -368,9 +372,9 @@ fn cli_close_bare_scalar_bounded_spaces_nul_and_dev_full() {
     let (rc_sp, out_sp, err_sp) = run_pjp(&["close", "--max-input-bytes", "16"], &spaces);
     assert_eq!(rc_sp, 4);
     assert!(out_sp.is_empty());
-    assert!(String::from_utf8(err_sp)
-        .unwrap()
-        .contains("\"error_code\":\"MaxInputBytesExceeded\""));
+    let err_sp_str = String::from_utf8(err_sp).unwrap();
+    assert!(err_sp_str.contains("\"error_code\":\"MaxInputBytesExceeded\""));
+    assert!(err_sp_str.contains("\"byte_offset\":16"));
 
     // 3. `/dev/zero` (or NUL prefix) with `--max-input-bytes 16` fails at byte 0 with exit 3.
     let zeros = [0u8; 100];
@@ -485,5 +489,193 @@ fn cli_epipe_broken_stdout_and_stderr_pipes_never_panic_across_all_subcommands()
             !stderr_text.contains("panicked at"),
             "{label}: panic output on broken stdout pipe: {stderr_text}"
         );
+    }
+}
+
+#[test]
+fn cli_long_key_amplification_enum_oversized_and_non_utf8_argv() {
+    let tmp = TempDir::new("amplification");
+
+    // 1. Long-key (60,000-char key, 10,000 elements) against diff, diff --inverse --emit-test-guards,
+    //    diff --jsonl, stream --schema, validate --schema, and validate --schema --jsonl.
+    let long_key = "k".repeat(60_000);
+    let n = 10_000usize;
+    let mut from_s = String::with_capacity(60_000 + n * 6 + 16);
+    let mut to_s = String::with_capacity(60_000 + n * 6 + 16);
+    from_s.push_str("{\"");
+    from_s.push_str(&long_key);
+    from_s.push_str("\":[");
+    to_s.push_str("{\"");
+    to_s.push_str(&long_key);
+    to_s.push_str("\":[");
+    for i in 0..n {
+        if i > 0 {
+            from_s.push(',');
+            to_s.push(',');
+        }
+        from_s.push_str(&i.to_string());
+        to_s.push_str(&(i + 1).to_string());
+    }
+    from_s.push_str("]}");
+    to_s.push_str("]}");
+
+    let from_file = tmp.write("from_amp.json", from_s.as_bytes());
+    let to_file = tmp.write("to_amp.json", to_s.as_bytes());
+    let jsonl_diff_file = tmp.write("diff_amp.jsonl", format!("{from_s}\n{to_s}\n").as_bytes());
+    let any_schema = tmp.write("any_schema.json", b"{}");
+
+    let f_str = from_file.to_str().unwrap();
+    let t_str = to_file.to_str().unwrap();
+    let jd_str = jsonl_diff_file.to_str().unwrap();
+    let sc_str = any_schema.to_str().unwrap();
+
+    // (a) `pjp diff` (default 256 MiB cap) -> exit 4, zero stdout
+    let (rc_d, out_d, err_d) = run_pjp(&["diff", f_str, t_str], b"");
+    assert_eq!(rc_d, 4, "stderr: {}", String::from_utf8_lossy(&err_d));
+    assert!(out_d.is_empty());
+    assert!(String::from_utf8(err_d)
+        .unwrap()
+        .contains("MaxOutputBytesExceeded"));
+
+    // (b) `pjp diff --inverse --emit-test-guards` -> exit 4, zero stdout
+    let (rc_di, out_di, err_di) = run_pjp(
+        &["diff", "--inverse", "--emit-test-guards", f_str, t_str],
+        b"",
+    );
+    assert_eq!(rc_di, 4, "stderr: {}", String::from_utf8_lossy(&err_di));
+    assert!(out_di.is_empty());
+    assert!(String::from_utf8(err_di)
+        .unwrap()
+        .contains("MaxOutputBytesExceeded"));
+
+    // (c) `pjp diff --jsonl` -> exit 4, MaxOutputBytesExceeded
+    let (rc_dj, out_dj, err_dj) = run_pjp(&["diff", "--jsonl", jd_str], b"");
+    assert_eq!(rc_dj, 4, "stderr: {}", String::from_utf8_lossy(&err_dj));
+    assert!(out_dj.is_empty());
+    assert!(String::from_utf8(err_dj)
+        .unwrap()
+        .contains("MaxOutputBytesExceeded"));
+
+    // (d) `pjp stream --schema` (tight --max-emitted-bytes AND default 256 MiB cap) -> exit 4
+    let (rc_ss, _out_ss, err_ss) = run_pjp(
+        &[
+            "stream",
+            "--schema",
+            sc_str,
+            "--max-emitted-bytes",
+            "1048576",
+            f_str,
+        ],
+        b"",
+    );
+    assert_eq!(rc_ss, 4, "stderr: {}", String::from_utf8_lossy(&err_ss));
+    assert!(String::from_utf8(err_ss)
+        .unwrap()
+        .contains("MaxEmittedEventBytesExceeded"));
+
+    let def_stream_out = Command::new(pjp_bin())
+        .args(["stream", "--schema", sc_str, f_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn pjp stream --schema default cap");
+    assert_eq!(def_stream_out.status.code(), Some(4));
+    assert!(String::from_utf8(def_stream_out.stderr)
+        .unwrap()
+        .contains("MaxEmittedEventBytesExceeded"));
+
+    // (e) `pjp validate --schema` (default 256 MiB cap) -> exit 4
+    let (rc_vs, out_vs, err_vs) = run_pjp(&["validate", "--schema", sc_str, f_str], b"");
+    assert_eq!(rc_vs, 4, "stderr: {}", String::from_utf8_lossy(&err_vs));
+    assert!(out_vs.is_empty());
+    assert!(String::from_utf8(err_vs)
+        .unwrap()
+        .contains("MaxEmittedEventBytesExceeded"));
+
+    // (e2) Valid medium long-key document bounds `validate` completed_pointers output (<= 64 KiB sample).
+    let med_key = "m".repeat(20_000);
+    let mut med_s = format!("{{\"{med_key}\":[");
+    for i in 0..200 {
+        if i > 0 {
+            med_s.push(',');
+        }
+        med_s.push_str(&i.to_string());
+    }
+    med_s.push_str("]}");
+    let med_file = tmp.write("med_amp.json", med_s.as_bytes());
+    let (rc_vm, out_vm, err_vm) = run_pjp(
+        &["validate", "--schema", sc_str, med_file.to_str().unwrap()],
+        b"",
+    );
+    assert_eq!(rc_vm, 0, "stderr: {}", String::from_utf8_lossy(&err_vm));
+    assert!(
+        out_vm.len() < 70_000,
+        "validate output must stay strictly bounded, got {} bytes",
+        out_vm.len()
+    );
+    let out_vm_str = String::from_utf8(out_vm).unwrap();
+    assert!(out_vm_str.contains("\"completed_pointers_truncated\":true"));
+    assert!(out_vm_str.contains("\"completed_count\":202"));
+
+    // (f) `pjp validate --schema --jsonl` (default 256 MiB cap) -> exit 4
+    let val_jsonl_file = tmp.write("val_amp.jsonl", format!("{from_s}\n").as_bytes());
+    let (rc_vj, out_vj, err_vj) = run_pjp(
+        &[
+            "validate",
+            "--schema",
+            sc_str,
+            "--jsonl",
+            val_jsonl_file.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(rc_vj, 4, "stderr: {}", String::from_utf8_lossy(&err_vj));
+    assert!(String::from_utf8(out_vj)
+        .unwrap()
+        .contains("\"error_code\":\"MaxEmittedEventBytesExceeded\""));
+
+    // 2. Oversized 1.1 MiB enum string on `pjp stream --schema` fails closed with EnumMismatch (exit 3).
+    let enum_schema = tmp.write(
+        "enum_schema.json",
+        br#"{"type":"object","properties":{"op":{"type":"string","enum":["read","list"]}},"required":["op"],"additionalProperties":false}"#,
+    );
+    let mut big_enum_payload = String::with_capacity(1_100_032);
+    big_enum_payload.push_str("{\"op\":\"");
+    for _ in 0..1_100_000 {
+        big_enum_payload.push('x');
+    }
+    big_enum_payload.push_str("\"}");
+    let big_enum_file = tmp.write("big_enum.json", big_enum_payload.as_bytes());
+    let (rc_em, _out_em, err_em) = run_pjp(
+        &[
+            "stream",
+            "--schema",
+            enum_schema.to_str().unwrap(),
+            big_enum_file.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert_eq!(rc_em, 3, "stderr: {}", String::from_utf8_lossy(&err_em));
+    assert!(String::from_utf8(err_em)
+        .unwrap()
+        .contains("\"error_code\":\"EnumMismatch\""));
+
+    // 3. Non-UTF-8 command-line argument exits 2 cleanly without panicking (never exit 101).
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bad_arg = OsStr::from_bytes(b"\xff\xfe");
+        let out = Command::new(pjp_bin())
+            .arg(bad_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn pjp with non-utf8 arg");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked at"));
     }
 }

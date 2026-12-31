@@ -536,6 +536,7 @@ fn seeded_500_bidirectional_diffs_match_committed_sha256_digest() {
             max_depth: 64,
             max_ops: 100_000,
             emit_test_guards: i % 2 == 1,
+            ..DiffOptions::default()
         };
         let bidir = diff_rfc6902_with_inverse(&from_doc, &to_doc, opts)
             .unwrap_or_else(|e| panic!("pair {i} diff error: {e}"));
@@ -592,6 +593,7 @@ fn linear_diff_work_counter_on_64_sibling_depth_256_chains() {
             max_depth: 512,
             max_ops: 10_000,
             emit_test_guards: false,
+            ..DiffOptions::default()
         },
     )
     .unwrap();

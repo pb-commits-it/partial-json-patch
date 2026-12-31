@@ -21,12 +21,15 @@ import {
   cloneJsonValue,
   decodeRfc6901Pointer,
   diffRfc6902,
+  diffRfc6902WithInverse,
   diffRfc6902WithStats,
   generateMergePatch,
   hasOwnDataProperty,
   jsonValueEquals,
   parseFullPatchJson,
+  serializeBidirectionalPatch,
   serializeCanonicalJson,
+  serializeFullPatchOps,
   type FullPatchOp,
   type JsonObject,
   type JsonValue,
@@ -700,5 +703,77 @@ describe("Adversarial anti-DoS hardening & deterministic mutation fuzzing suite"
         }
       }
     }
+  });
+
+  it("fails closed on long-key pointer amplification in diffRfc6902, serializeFullPatchOps, and SchemaToolCallPatcher", () => {
+    const longKey = "k".repeat(60_000);
+    const n = 10_000;
+    const fromArr: JsonValue[] = new Array<JsonValue>(n);
+    const toArr: JsonValue[] = new Array<JsonValue>(n);
+    for (let i = 0; i < n; i += 1) {
+      fromArr[i] = i;
+      toArr[i] = i + 1;
+    }
+    const fromDoc: JsonObject = { [longKey]: fromArr };
+    const toDoc: JsonObject = { [longKey]: toArr };
+
+    // 1. Default diffRfc6902 (256 MiB output cap) fails closed with typed MaxOutputBytesExceeded.
+    assert.throws(
+      () => diffRfc6902(fromDoc, toDoc),
+      (err: unknown) =>
+        err instanceof FullPatchError &&
+        err.code === "MaxOutputBytesExceeded" &&
+        err.isLimitError(),
+    );
+
+    // 2. Inverse + test guards fails closed under explicit tight budget.
+    assert.throws(
+      () =>
+        diffRfc6902WithInverse(fromDoc, toDoc, {
+          emitTestGuards: true,
+          maxOutputBytes: 1_048_576,
+        }),
+      (err: unknown) =>
+        err instanceof FullPatchError &&
+        err.code === "MaxOutputBytesExceeded" &&
+        err.isLimitError(),
+    );
+
+    // 3. serializeFullPatchOps / serializeBidirectionalPatch fail closed with typed limit error (never RangeError).
+    const bigOps: FullPatchOp[] = new Array<FullPatchOp>(n);
+    for (let i = 0; i < n; i += 1) {
+      bigOps[i] = { op: "replace", path: `/${longKey}/${i}`, value: i + 1 };
+    }
+    assert.throws(
+      () => serializeFullPatchOps(bigOps),
+      (err: unknown) =>
+        err instanceof FullPatchError &&
+        err.code === "MaxOutputBytesExceeded" &&
+        err.isLimitError(),
+    );
+    assert.throws(
+      () => serializeBidirectionalPatch({ forward: bigOps, inverse: [] }),
+      (err: unknown) =>
+        err instanceof FullPatchError &&
+        err.code === "MaxOutputBytesExceeded" &&
+        err.isLimitError(),
+    );
+
+    // 4. Default SchemaToolCallPatcher fails closed with MaxEmittedEventBytesExceeded on long-key amplification.
+    const anySchema = SchemaSpec.fromJsonBytes("{}");
+    const jsonStr = `{"${longKey}":[${fromArr.join(",")}]}`;
+    const tool = new SchemaToolCallPatcher(anySchema);
+    assert.throws(
+      () => {
+        for (let pos = 0; pos < jsonStr.length; pos += 4096) {
+          tool.pushText(jsonStr.slice(pos, pos + 4096));
+        }
+        tool.finish();
+      },
+      (err: unknown) =>
+        err instanceof SchemaError &&
+        err.code === "MaxEmittedEventBytesExceeded" &&
+        err.isLimitError(),
+    );
   });
 });

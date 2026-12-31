@@ -71,7 +71,13 @@ import {
   type StreamEvent,
   type ValueKind,
 } from "./patch.js";
-import { PointerTracker, type ContainerFrame } from "./stack.js";
+import {
+  FastStringSet,
+  PointerTracker,
+  createRandomHashKey4,
+  type ContainerFrame,
+  type HashKey4,
+} from "./stack.js";
 import { encodeCodePointToUtf8, Utf8Decoder, type PendingUtf16High } from "./utf8.js";
 import {
   canonicalUtf8ByteLength,
@@ -246,6 +252,8 @@ export class PartialJsonPatcher {
   private nextBatchSeq = 0;
   private nextOccurrenceId = 0;
   private cumulativeEmitted = 0;
+
+  private readonly hashKey: HashKey4 = createRandomHashKey4();
 
   constructor(config: PartialParserConfig = {}, layer: ErrorLayer = RAW_JSON_LAYER, docIndex: number | null = null) {
     this.cfg = resolveParserConfig(config);
@@ -518,8 +526,8 @@ export class PartialJsonPatcher {
               kind: "object",
               state: "expect-key-or-end",
               memberCount: 0,
-              parsedKeys: new Set<string>(),
-              seenKeys: new Set<string>(),
+              parsedKeys: new FastStringSet(this.hashKey),
+              seenKeys: new FastStringSet(this.hashKey),
               activeKey: null,
               activeKeyOpenCoords: initialCoords(),
             }
@@ -1343,11 +1351,23 @@ export class PartialJsonPatcher {
   }
 }
 
-/** Convenience helper computing syntactic prefix closure of a single byte/string slice. */
-export function closeSyntactic(
+/** Outcome of syntactic prefix closure (`closeSyntacticOutcome`). */
+export interface ClosureOutcome {
+  readonly snapshot: ProvisionalSnapshot;
+  readonly complete: boolean;
+}
+
+/**
+ * Computes syntactic prefix closure of a UTF-8 byte slice or UTF-16 string,
+ * calling `finish()` so complete root values (including bare root scalars such
+ * as `"42"`) return `complete: true` with the finalized root value, while
+ * truncated prefixes return `complete: false` with the provisional closure and
+ * syntax or resource-limit errors fail closed.
+ */
+export function closeSyntacticOutcome(
   input: Uint8Array | string,
   config: PartialParserConfig = {},
-): ProvisionalSnapshot {
+): ClosureOutcome {
   const patcher = new PartialJsonPatcher({
     ...config,
     outputMode: "events-only",
@@ -1362,11 +1382,41 @@ export function closeSyntactic(
   } else {
     patcher.push(input);
   }
-  return patcher.snapshotProvisional()!;
+  const snap = patcher.snapshotProvisional()!;
+  const totalBytes = patcher.bytesConsumed();
+  try {
+    const done = patcher.finish();
+    return {
+      snapshot: {
+        root: { kind: "value", value: done.document!.value },
+        bytesConsumed: totalBytes,
+      },
+      complete: true,
+    };
+  } catch (err) {
+    if (err instanceof ParseError) {
+      const isTruncatedPrefix =
+        err.code === "UnexpectedEof" ||
+        (err.code === "InvalidUtf8" && err.byteOffset + 3 >= totalBytes);
+      if (isTruncatedPrefix) {
+        return { snapshot: snap, complete: false };
+      }
+    }
+    throw err;
+  }
+}
+
+/** Convenience helper computing syntactic prefix closure of a single byte/string slice. */
+export function closeSyntactic(
+  input: Uint8Array | string,
+  config: PartialParserConfig = {},
+): ProvisionalSnapshot {
+  return closeSyntacticOutcome(input, config).snapshot;
 }
 
 export * from "./sse.js";
 export {
+  DEFAULT_DIFF_MAX_OUTPUT_BYTES,
   DEFAULT_FULL_PATCH_LIMITS,
   DEFAULT_MERGE_PATCH_LIMITS,
   FullPatchEngine,
@@ -1407,6 +1457,9 @@ export {
 } from "./rfc_patch.js";
 export {
   ANY_NODE_ID,
+  DEFAULT_MAX_COMPLETED_POINTERS,
+  DEFAULT_MAX_COMPLETED_POINTER_BYTES,
+  DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
   DEFAULT_SCHEMA_LIMITS,
   DEFAULT_SCHEMA_TRACKER_CONFIG,
   SchemaError,
@@ -1418,6 +1471,7 @@ export {
   serializeSchemaEvent,
   type CompletionReport,
   type InFlightState,
+  type LiveFrameState,
   type NodeId,
   type RetainedValueOverflowPolicy,
   type SchemaErrorCode,

@@ -1,6 +1,6 @@
 [package]
 name = "pjp-cli"
-description = "Command-line streaming partial-JSON patch emitter, bounded replayer, and syntactic closer"
+description = "Command-line streaming partial-JSON patch emitter, RFC 6902/7396 diff/apply engine, schema validator, bounded replayer, and syntactic closer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

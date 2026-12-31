@@ -1,6 +1,6 @@
 [package]
 name = "partial-json-patch"
-description = "Zero-dependency streaming partial-JSON parser, RFC 6902 diff emitter, and strict SSE deframer"
+description = "Zero-dependency streaming partial-JSON parser, transactional RFC 6902/7396 patch & diff engine, schema-guided validator, and strict SSE deframer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

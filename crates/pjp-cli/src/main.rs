@@ -35,7 +35,16 @@ pub(crate) const EXIT_LIMIT: u8 = 4;
 pub(crate) const EXIT_INCOMPLETE_REPLAY: u8 = 5;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                write_stderr_line("error: non-UTF-8 command-line argument");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        }
+    }
     if args.is_empty() {
         print_usage();
         return ExitCode::from(EXIT_USAGE);
@@ -82,7 +91,9 @@ pub(crate) fn print_usage() {
                                    (canonical ASCII integer 0..=9007199254740991, default 8388608)\n  \
          --max-tx-cloned-bytes N   max cumulative copy-cloned bytes per apply transaction\n  \
          --max-tx-cloned-nodes N   max cumulative copy-cloned nodes per apply transaction\n  \
-         --max-tx-traversal-nodes N max cumulative measured subtree nodes per apply transaction\n\n\
+         --max-tx-traversal-nodes N max cumulative measured subtree nodes per apply transaction\n  \
+         --max-output-bytes N      max cumulative diff output bytes (default 268435456)\n  \
+         --max-emitted-bytes N     max cumulative stream/schema emitted bytes (default 268435456)\n\n\
          Replay cost note:\n  \
          Persistent replay avoids whole-document clones per batch, but still parses\n  \
          NDJSON, decodes paths, looks up keys, validates and copies values, may traverse\n  \
@@ -594,6 +605,7 @@ fn cmd_stream(args: &[String]) -> u8 {
             } else {
                 SchemaValidationMode::StrictFailClosed
             },
+            max_emitted_event_bytes: cfg.limits.max_emitted_bytes,
             ..SchemaTrackerConfig::default()
         };
         Some(SchemaStreamTracker::new(spec, tracker_cfg))

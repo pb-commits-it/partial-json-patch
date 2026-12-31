@@ -254,5 +254,56 @@
       "expected_line": 1,
       "expected_column": 3
     }
+  ],
+  "close_syntactic_vectors": [
+    {
+      "name": "complete_root_integer_42",
+      "input": "42",
+      "expected_complete": true,
+      "expected_state": "value",
+      "expected_canonical_json": "42"
+    },
+    {
+      "name": "complete_root_negative_float",
+      "input": "-0.5",
+      "expected_complete": true,
+      "expected_state": "value",
+      "expected_canonical_json": "-0.5"
+    },
+    {
+      "name": "complete_root_boolean_true",
+      "input": "true",
+      "expected_complete": true,
+      "expected_state": "value",
+      "expected_canonical_json": "true"
+    },
+    {
+      "name": "complete_root_string",
+      "input": "\"hi\"",
+      "expected_complete": true,
+      "expected_state": "value",
+      "expected_canonical_json": "\"hi\""
+    },
+    {
+      "name": "truncated_array_number",
+      "input": "[42",
+      "expected_complete": false,
+      "expected_state": "value",
+      "expected_canonical_json": "[]"
+    },
+    {
+      "name": "truncated_object_string",
+      "input": "{\"a\":\"he",
+      "expected_complete": false,
+      "expected_state": "value",
+      "expected_canonical_json": "{\"a\":\"he\"}"
+    },
+    {
+      "name": "empty_pending_root",
+      "input": "",
+      "expected_complete": false,
+      "expected_state": "pending",
+      "expected_canonical_json": null
+    }
   ]
 }

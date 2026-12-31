@@ -156,7 +156,124 @@ fn golden_schema_stream_vectors_and_invalid_keyword_rejections() {
         }
     }
 
-    // 2. Unsupported keywords fail closed with InvalidSchema.
+    // 2. Retention-independent enum & const vectors (including 1.1 MiB strings, small caps,
+    //    object const with retain_completed_values = false, and positive controls).
+    for vec in golden["retention_independent_vectors"].as_array().unwrap() {
+        let name = vec["name"].as_str().unwrap();
+        let schema_str = vec["schema"].as_str().unwrap();
+        let schema = SchemaSpec::from_json_bytes(schema_str.as_bytes(), SchemaLimits::default())
+            .unwrap_or_else(|e| panic!("{name}: schema compile failed: {e}"));
+        let prefix = vec["payload_prefix"].as_str().unwrap();
+        let repeat_char = vec["repeat_char"].as_str().unwrap();
+        let repeat_count = vec["repeat_count"].as_u64().unwrap() as usize;
+        let suffix = vec["payload_suffix"].as_str().unwrap();
+        let mut payload =
+            String::with_capacity(prefix.len() + repeat_char.len() * repeat_count + suffix.len());
+        payload.push_str(prefix);
+        for _ in 0..repeat_count {
+            payload.push_str(repeat_char);
+        }
+        payload.push_str(suffix);
+        let payload_bytes = payload.as_bytes();
+
+        let retain = vec["retain_completed_values"].as_bool().unwrap();
+        let max_tracked = vec["max_tracked_value_bytes"].as_u64().unwrap() as usize;
+        let test_one_byte = vec["test_one_byte_chunks"].as_bool().unwrap();
+
+        let strides: &[usize] = if test_one_byte { &[0, 1] } else { &[0] };
+        for &stride in strides {
+            let parser_cfg = ParserConfig {
+                output_mode: OutputMode::EventsOnly,
+                string_emit_mode: StringEmitMode::EveryChunk,
+                duplicate_keys: DuplicateKeyPolicy::RejectDuplicate,
+                number_mode: NumberMode::RawLexeme,
+                retain_document_tree: false,
+                allow_utf8_bom: false,
+                limits: ParserLimits::default(),
+                ..ParserConfig::default()
+            };
+            let tracker_cfg = SchemaTrackerConfig {
+                validation_mode: SchemaValidationMode::StrictFailClosed,
+                retain_completed_values: retain,
+                max_tracked_value_bytes: max_tracked,
+                ..SchemaTrackerConfig::default()
+            };
+            let mut patcher =
+                SchemaToolCallPatcher::new(schema.clone(), parser_cfg, tracker_cfg).unwrap();
+
+            let mut events: Vec<SchemaEvent> = Vec::new();
+            let mut err_opt: Option<SchemaToolCallError> = None;
+
+            if stride == 0 {
+                match patcher.push(payload_bytes) {
+                    Ok(out) => events.extend(out.schema_events),
+                    Err(e) => err_opt = Some(e),
+                }
+            } else {
+                for chunk in payload_bytes.chunks(stride) {
+                    match patcher.push(chunk) {
+                        Ok(out) => events.extend(out.schema_events),
+                        Err(e) => {
+                            err_opt = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if err_opt.is_none() {
+                match patcher.finish() {
+                    Ok(done) => events.extend(done.schema_events),
+                    Err(e) => err_opt = Some(e),
+                }
+            }
+
+            if let Some(exp_code) = vec.get("expected_strict_error").and_then(|v| v.as_str()) {
+                let err = err_opt
+                    .unwrap_or_else(|| panic!("{name} stride {stride}: expected strict error"));
+                match err {
+                    SchemaToolCallError::Schema(SchemaError::StrictViolation {
+                        violation,
+                        partial_events,
+                    }) => {
+                        assert_eq!(violation.code.as_str(), exp_code, "{name} stride {stride}");
+                        if let Some(exp_ptr) = vec.get("expected_pointer").and_then(|v| v.as_str())
+                        {
+                            assert_eq!(violation.pointer, exp_ptr, "{name} stride {stride}");
+                        }
+                        let has_ready = events
+                            .iter()
+                            .chain(partial_events.iter())
+                            .any(|e| matches!(e, SchemaEvent::RequiredFieldsReady { .. }));
+                        assert!(
+                            !has_ready,
+                            "{name} stride {stride}: RequiredFieldsReady must not fire on mismatch"
+                        );
+                    }
+                    other => panic!("{name} stride {stride}: unexpected error {other}"),
+                }
+            } else {
+                assert!(
+                    err_opt.is_none(),
+                    "{name} stride {stride}: unexpected error {:?}",
+                    err_opt
+                );
+                if vec
+                    .get("expect_required_ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    assert!(
+                        events
+                            .iter()
+                            .any(|e| matches!(e, SchemaEvent::RequiredFieldsReady { .. })),
+                        "{name} stride {stride}: expected RequiredFieldsReady"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Unsupported keywords fail closed with InvalidSchema.
     for inv in golden["invalid_schemas"].as_array().unwrap() {
         let name = inv["name"].as_str().unwrap();
         let s = inv["schema"].as_str().unwrap();
@@ -314,6 +431,7 @@ fn aggregate_retained_value_and_in_flight_memory_budgets() {
         max_total_retained_value_bytes: 100,
         max_in_flight_value_bytes: 1_024,
         retained_value_overflow: RetainedValueOverflowPolicy::OmitValue,
+        ..SchemaTrackerConfig::default()
     };
     let mut omit_patcher =
         SchemaToolCallPatcher::new(schema.clone(), parser_cfg.clone(), omit_cfg).unwrap();

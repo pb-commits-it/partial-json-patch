@@ -7,12 +7,13 @@ use std::io::{self, BufWriter, Read, Write};
 use partial_json_patch::value::{write_json_escaped_str, write_u64_ascii};
 use partial_json_patch::{
     apply_merge_patch, diff_rfc6902, diff_rfc6902_with_inverse, for_each_bounded_line,
-    generate_merge_patch, parse_full_patch_json, write_full_patch_ops_json, ArrayShiftLimit,
-    DiffOptions, DuplicateKeyPolicy, FullPatchEngine, FullPatchError, FullPatchLimits, JsonValue,
+    generate_merge_patch, parse_full_patch_json, ArrayShiftLimit, DiffOptions, DuplicateKeyPolicy,
+    FullPatchEngine, FullPatchError, FullPatchLimits, FullPatchOp, InFlightState, JsonValue,
     MergePatchLimits, MergePatchNullPolicy, NumberMode, OutputMode, ParseError, ParserConfig,
     ParserLimits, PartialJsonPatcher, ReplayError, ReplayLimits, SchemaError, SchemaEvent,
     SchemaLimits, SchemaSpec, SchemaStreamTracker, SchemaToolCallError, SchemaToolCallPatcher,
     SchemaTrackerConfig, SchemaValidationMode, SplitBatchError, StringEmitMode,
+    DEFAULT_DIFF_MAX_OUTPUT_BYTES, DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
 };
 
 use crate::{
@@ -232,6 +233,29 @@ fn read_bounded_bytes<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8
 // `pjp diff`
 // ---------------------------------------------------------------------------
 
+fn stream_full_patch_ops_json<W: Write>(
+    ops: &[FullPatchOp],
+    out: &mut W,
+    scratch: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let mut written = 0usize;
+    out.write_all(b"[")?;
+    written = written.saturating_add(1);
+    for (idx, op) in ops.iter().enumerate() {
+        if idx > 0 {
+            out.write_all(b",")?;
+            written = written.saturating_add(1);
+        }
+        scratch.clear();
+        op.write_canonical_json(scratch);
+        out.write_all(scratch)?;
+        written = written.saturating_add(scratch.len());
+    }
+    out.write_all(b"]")?;
+    written = written.saturating_add(1);
+    Ok(written)
+}
+
 pub(crate) fn cmd_diff(args: &[String]) -> u8 {
     let mut inverse = false;
     let mut emit_test_guards = false;
@@ -239,6 +263,7 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
     let mut jsonl = false;
     let mut max_depth: usize = 256;
     let mut max_ops: usize = 1_000_000;
+    let mut max_output_bytes: usize = DEFAULT_DIFF_MAX_OUTPUT_BYTES;
     let mut max_input_bytes: u64 = ParserLimits::default().max_total_input_bytes;
     let mut max_line_bytes: usize = ReplayLimits::default().max_replay_line_bytes;
     let mut positionals: Vec<String> = Vec::new();
@@ -271,6 +296,12 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
             }
             "--max-ops" => {
                 max_ops = match parse_usize_flag(args, &mut i, arg) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+            }
+            "--max-output-bytes" => {
+                max_output_bytes = match parse_usize_flag(args, &mut i, arg) {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
@@ -326,18 +357,10 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
         let mut out = BufWriter::new(stdout.lock());
         let mut prev_doc: Option<JsonValue> = None;
         let mut pair_index: u64 = 0;
-        let mut line_out: Vec<u8> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut header_buf: Vec<u8> = Vec::with_capacity(64);
+        let mut remaining_output_bytes: usize = max_output_bytes;
         let mut fatal_code: Option<u8> = None;
-
-        let diff_opts = DiffOptions {
-            max_depth,
-            max_ops,
-            emit_test_guards,
-        };
-        let merge_limits = MergePatchLimits {
-            max_depth,
-            max_doc_bytes: max_line_bytes.max(134_217_728),
-        };
 
         let res = for_each_bounded_line(reader, max_line_bytes, |raw_line| {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -353,8 +376,12 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
             };
             if let Some(prev) = prev_doc.replace(curr_doc) {
                 let curr_ref = prev_doc.as_ref().expect("just inserted");
-                line_out.clear();
-                if merge_patch {
+                header_buf.clear();
+                let write_res: io::Result<usize> = if merge_patch {
+                    let merge_limits = MergePatchLimits {
+                        max_depth,
+                        max_doc_bytes: remaining_output_bytes.min(max_line_bytes.max(134_217_728)),
+                    };
                     match generate_merge_patch(
                         &prev,
                         curr_ref,
@@ -362,11 +389,29 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
                         MergePatchNullPolicy::RejectExplicitNull,
                     ) {
                         Ok(mp) => {
-                            line_out.extend_from_slice(b"{\"pair_index\":");
-                            write_u64_ascii(pair_index, &mut line_out);
-                            line_out.extend_from_slice(b",\"merge_patch\":");
-                            mp.write_canonical_json(&mut line_out);
-                            line_out.extend_from_slice(b"}\n");
+                            header_buf.extend_from_slice(b"{\"pair_index\":");
+                            write_u64_ascii(pair_index, &mut header_buf);
+                            header_buf.extend_from_slice(b",\"merge_patch\":");
+                            let total = header_buf
+                                .len()
+                                .saturating_add(mp.canonical_utf8_len())
+                                .saturating_add(2);
+                            if total > remaining_output_bytes {
+                                fatal_code = Some(emit_full_patch_error_and_code(
+                                    &FullPatchError::MaxOutputBytesExceeded,
+                                    "diff",
+                                ));
+                                return Err(ReplayError::InvalidBatchJson(
+                                    "max_output_bytes exceeded".to_owned(),
+                                ));
+                            }
+                            scratch.clear();
+                            mp.write_canonical_json(&mut scratch);
+                            out.write_all(&header_buf)
+                                .and_then(|()| out.write_all(&scratch))
+                                .and_then(|()| out.write_all(b"}\n"))
+                                .and_then(|()| out.flush())
+                                .map(|()| total)
                         }
                         Err(err) => {
                             fatal_code = Some(emit_full_patch_error_and_code(&err, "diff"));
@@ -374,17 +419,40 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
                         }
                     }
                 } else if inverse {
+                    let diff_opts = DiffOptions {
+                        max_depth,
+                        max_ops,
+                        emit_test_guards,
+                        max_output_bytes: remaining_output_bytes,
+                    };
                     match diff_rfc6902_with_inverse(&prev, curr_ref, diff_opts) {
                         Ok(bidir) => {
-                            line_out.extend_from_slice(b"{\"pair_index\":");
-                            write_u64_ascii(pair_index, &mut line_out);
-                            line_out.extend_from_slice(b",\"op_count\":");
-                            write_u64_ascii(bidir.forward.len() as u64, &mut line_out);
-                            line_out.extend_from_slice(b",\"forward\":");
-                            write_full_patch_ops_json(&bidir.forward, &mut line_out);
-                            line_out.extend_from_slice(b",\"inverse\":");
-                            write_full_patch_ops_json(&bidir.inverse, &mut line_out);
-                            line_out.extend_from_slice(b"}\n");
+                            header_buf.extend_from_slice(b"{\"pair_index\":");
+                            write_u64_ascii(pair_index, &mut header_buf);
+                            header_buf.extend_from_slice(b",\"op_count\":");
+                            write_u64_ascii(bidir.forward.len() as u64, &mut header_buf);
+                            header_buf.extend_from_slice(b",\"forward\":");
+                            out.write_all(&header_buf).and_then(|()| {
+                                let w1 = stream_full_patch_ops_json(
+                                    &bidir.forward,
+                                    &mut out,
+                                    &mut scratch,
+                                )?;
+                                out.write_all(b",\"inverse\":")?;
+                                let w2 = stream_full_patch_ops_json(
+                                    &bidir.inverse,
+                                    &mut out,
+                                    &mut scratch,
+                                )?;
+                                out.write_all(b"}\n")?;
+                                out.flush()?;
+                                Ok(header_buf
+                                    .len()
+                                    .saturating_add(w1)
+                                    .saturating_add(11)
+                                    .saturating_add(w2)
+                                    .saturating_add(2))
+                            })
                         }
                         Err(err) => {
                             fatal_code = Some(emit_full_patch_error_and_code(&err, "diff"));
@@ -392,28 +460,43 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
                         }
                     }
                 } else {
+                    let diff_opts = DiffOptions {
+                        max_depth,
+                        max_ops,
+                        emit_test_guards,
+                        max_output_bytes: remaining_output_bytes,
+                    };
                     match diff_rfc6902(&prev, curr_ref, diff_opts) {
                         Ok(ops) => {
-                            line_out.extend_from_slice(b"{\"pair_index\":");
-                            write_u64_ascii(pair_index, &mut line_out);
-                            line_out.extend_from_slice(b",\"op_count\":");
-                            write_u64_ascii(ops.len() as u64, &mut line_out);
-                            line_out.extend_from_slice(b",\"ops\":");
-                            write_full_patch_ops_json(&ops, &mut line_out);
-                            line_out.extend_from_slice(b"}\n");
+                            header_buf.extend_from_slice(b"{\"pair_index\":");
+                            write_u64_ascii(pair_index, &mut header_buf);
+                            header_buf.extend_from_slice(b",\"op_count\":");
+                            write_u64_ascii(ops.len() as u64, &mut header_buf);
+                            header_buf.extend_from_slice(b",\"ops\":");
+                            out.write_all(&header_buf).and_then(|()| {
+                                let w = stream_full_patch_ops_json(&ops, &mut out, &mut scratch)?;
+                                out.write_all(b"}\n")?;
+                                out.flush()?;
+                                Ok(header_buf.len().saturating_add(w).saturating_add(2))
+                            })
                         }
                         Err(err) => {
                             fatal_code = Some(emit_full_patch_error_and_code(&err, "diff"));
                             return Err(ReplayError::InvalidBatchJson(err.to_string()));
                         }
                     }
-                }
-                if let Err(e) = out.write_all(&line_out).and_then(|()| out.flush()) {
-                    write_stderr_line(&format!("error: output write failed: {e}"));
-                    fatal_code = Some(EXIT_SYNTAX_OR_PROTOCOL);
-                    return Err(ReplayError::InvalidBatchJson(
-                        "output write failed".to_owned(),
-                    ));
+                };
+                match write_res {
+                    Ok(written) => {
+                        remaining_output_bytes = remaining_output_bytes.saturating_sub(written);
+                    }
+                    Err(e) => {
+                        write_stderr_line(&format!("error: output write failed: {e}"));
+                        fatal_code = Some(EXIT_SYNTAX_OR_PROTOCOL);
+                        return Err(ReplayError::InvalidBatchJson(
+                            "output write failed".to_owned(),
+                        ));
+                    }
                 }
                 pair_index += 1;
             }
@@ -475,11 +558,14 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
         Err(c) => return c,
     };
 
-    let mut out_bytes = Vec::new();
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut scratch = Vec::new();
+
     if merge_patch {
         let merge_limits = MergePatchLimits {
             max_depth,
-            max_doc_bytes: 134_217_728,
+            max_doc_bytes: max_output_bytes.min(134_217_728),
         };
         let mp = match generate_merge_patch(
             &from_doc,
@@ -490,37 +576,41 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
             Ok(v) => v,
             Err(err) => return emit_full_patch_error_and_code(&err, "diff"),
         };
-        mp.write_canonical_json(&mut out_bytes);
-        out_bytes.push(b'\n');
-    } else if inverse {
-        let opts = DiffOptions {
-            max_depth,
-            max_ops,
-            emit_test_guards,
-        };
+        mp.write_canonical_json(&mut scratch);
+        scratch.push(b'\n');
+        return write_and_flush_bytes(&mut out, &scratch);
+    }
+
+    let opts = DiffOptions {
+        max_depth,
+        max_ops,
+        emit_test_guards,
+        max_output_bytes,
+    };
+
+    let stream_res: io::Result<()> = if inverse {
         let bidir = match diff_rfc6902_with_inverse(&from_doc, &to_doc, opts) {
             Ok(b) => b,
             Err(err) => return emit_full_patch_error_and_code(&err, "diff"),
         };
-        bidir.write_canonical_json(&mut out_bytes);
-        out_bytes.push(b'\n');
+        out.write_all(b"{\"forward\":")
+            .and_then(|()| stream_full_patch_ops_json(&bidir.forward, &mut out, &mut scratch))
+            .and_then(|_| out.write_all(b",\"inverse\":"))
+            .and_then(|()| stream_full_patch_ops_json(&bidir.inverse, &mut out, &mut scratch))
+            .and_then(|_| out.write_all(b"}\n"))
     } else {
-        let opts = DiffOptions {
-            max_depth,
-            max_ops,
-            emit_test_guards,
-        };
         let ops = match diff_rfc6902(&from_doc, &to_doc, opts) {
             Ok(o) => o,
             Err(err) => return emit_full_patch_error_and_code(&err, "diff"),
         };
-        write_full_patch_ops_json(&ops, &mut out_bytes);
-        out_bytes.push(b'\n');
-    }
+        stream_full_patch_ops_json(&ops, &mut out, &mut scratch).and_then(|_| out.write_all(b"\n"))
+    };
 
-    let stdout = io::stdout();
-    let mut lock = stdout.lock();
-    write_and_flush_bytes(&mut lock, &out_bytes)
+    if let Err(e) = stream_res {
+        write_stderr_line(&format!("error: output write failed: {e}"));
+        return EXIT_SYNTAX_OR_PROTOCOL;
+    }
+    flush_output(&mut out)
 }
 
 // ---------------------------------------------------------------------------
@@ -530,7 +620,6 @@ pub(crate) fn cmd_diff(args: &[String]) -> u8 {
 pub(crate) fn cmd_apply(args: &[String]) -> u8 {
     let mut merge_patch = false;
     let mut limits = FullPatchLimits::default();
-    let mut explicit_tx_cloned_bytes = false;
     let mut max_array_shifts: Option<ArrayShiftLimit> = None;
     let mut patch_path: Option<String> = None;
     let mut doc_path: Option<String> = None;
@@ -575,16 +664,12 @@ pub(crate) fn cmd_apply(args: &[String]) -> u8 {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
-                if !explicit_tx_cloned_bytes {
-                    limits.max_tx_cloned_bytes = limits.replay.max_replay_doc_bytes;
-                }
             }
             "--max-tx-cloned-bytes" => {
                 limits.max_tx_cloned_bytes = match parse_usize_flag(args, &mut i, arg) {
-                    Ok(v) => v,
+                    Ok(v) => Some(v),
                     Err(c) => return c,
                 };
-                explicit_tx_cloned_bytes = true;
             }
             "--max-tx-cloned-nodes" => {
                 limits.max_tx_cloned_nodes = match parse_usize_flag(args, &mut i, arg) {
@@ -722,15 +807,20 @@ pub(crate) fn cmd_apply(args: &[String]) -> u8 {
 // `pjp validate`
 // ---------------------------------------------------------------------------
 
-fn write_completed_pointers_field(pointers: &[String], out: &mut Vec<u8>) {
+fn write_completed_pointers_field(state: &InFlightState, out: &mut Vec<u8>) {
     out.extend_from_slice(b",\"completed_pointers\":[");
-    for (idx, p) in pointers.iter().enumerate() {
+    for (idx, p) in state.completed_pointers.iter().enumerate() {
         if idx > 0 {
             out.push(b',');
         }
         write_json_escaped_str(p, out);
     }
     out.push(b']');
+    if state.completed_pointers_truncated {
+        out.extend_from_slice(b",\"completed_count\":");
+        write_u64_ascii(state.completed_count as u64, out);
+        out.extend_from_slice(b",\"completed_pointers_truncated\":true");
+    }
 }
 
 struct ValidateSliceOpts<'a> {
@@ -738,6 +828,7 @@ struct ValidateSliceOpts<'a> {
     diagnostic_only: bool,
     max_depth: usize,
     max_input_bytes: u64,
+    max_emitted_bytes: u64,
     chunk_size: usize,
 }
 
@@ -757,7 +848,7 @@ fn validate_single_slice_jsonl(
         limits: ParserLimits {
             max_depth: opts.max_depth,
             max_total_input_bytes: opts.max_input_bytes,
-            max_emitted_bytes: u64::MAX,
+            max_emitted_bytes: opts.max_emitted_bytes,
             ..ParserLimits::default()
         },
         ..ParserConfig::default()
@@ -771,6 +862,7 @@ fn validate_single_slice_jsonl(
                 SchemaValidationMode::StrictFailClosed
             },
             retain_completed_values: false,
+            max_emitted_event_bytes: opts.max_emitted_bytes,
             ..SchemaTrackerConfig::default()
         };
         let mut patcher = SchemaToolCallPatcher::new(schema.clone(), parser_cfg, tracker_cfg)
@@ -821,23 +913,19 @@ fn validate_single_slice_jsonl(
                     out_buf.extend_from_slice(b"}\n");
                     return EXIT_SYNTAX_OR_PROTOCOL;
                 }
-                let completed: Vec<String> = patcher
-                    .in_flight_state()
-                    .completed_pointers
-                    .into_iter()
-                    .collect();
+                let state = patcher.in_flight_state();
                 out_buf.extend_from_slice(b"{\"line_index\":");
                 write_u64_ascii(line_index, out_buf);
                 out_buf.extend_from_slice(b",\"status\":\"ok\",\"bytes\":");
                 write_u64_ascii(line.len() as u64, out_buf);
-                write_completed_pointers_field(&completed, out_buf);
+                write_completed_pointers_field(&state, out_buf);
                 out_buf.extend_from_slice(b"}\n");
                 EXIT_OK
             }
             Err(err) => write_jsonl_tool_call_error(line_index, &err, out_buf),
         }
     } else {
-        // Pure syntax validation + completed pointers via root Any schema tracker.
+        // Pure syntax validation + bounded completed pointers via root Any schema tracker.
         let any_schema = SchemaSpec::from_json_bytes(b"{}", SchemaLimits::default())
             .expect("empty object schema is valid");
         let mut patcher = PartialJsonPatcher::new(parser_cfg);
@@ -845,30 +933,39 @@ fn validate_single_slice_jsonl(
             any_schema,
             SchemaTrackerConfig {
                 retain_completed_values: false,
+                max_emitted_event_bytes: opts.max_emitted_bytes,
                 ..SchemaTrackerConfig::default()
             },
         );
         for chunk in line.chunks(opts.chunk_size.max(1)) {
             match patcher.push(chunk) {
                 Ok(out) => {
-                    let _ = tracker.ingest_events(&out.events);
+                    if let Err(se) = tracker.ingest_events(&out.events) {
+                        return write_jsonl_tool_call_error(
+                            line_index,
+                            &SchemaToolCallError::Schema(se),
+                            out_buf,
+                        );
+                    }
                 }
                 Err(err) => return write_jsonl_parse_error(line_index, &err, out_buf),
             }
         }
         match patcher.finish_with_events() {
             Ok((_, events, _)) => {
-                let _ = tracker.ingest_events(&events);
-                let completed: Vec<String> = tracker
-                    .in_flight_state(None)
-                    .completed_pointers
-                    .into_iter()
-                    .collect();
+                if let Err(se) = tracker.ingest_events(&events) {
+                    return write_jsonl_tool_call_error(
+                        line_index,
+                        &SchemaToolCallError::Schema(se),
+                        out_buf,
+                    );
+                }
+                let state = tracker.in_flight_state(None);
                 out_buf.extend_from_slice(b"{\"line_index\":");
                 write_u64_ascii(line_index, out_buf);
                 out_buf.extend_from_slice(b",\"status\":\"ok\",\"bytes\":");
                 write_u64_ascii(patcher.bytes_consumed(), out_buf);
-                write_completed_pointers_field(&completed, out_buf);
+                write_completed_pointers_field(&state, out_buf);
                 out_buf.extend_from_slice(b"}\n");
                 EXIT_OK
             }
@@ -937,6 +1034,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
     let mut chunk_size: usize = 4096;
     let mut max_depth: usize = 256;
     let mut max_input_bytes: u64 = ParserLimits::default().max_total_input_bytes;
+    let mut max_emitted_bytes: u64 = DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES;
     let mut max_line_bytes: usize = ReplayLimits::default().max_replay_line_bytes;
     let mut input_path: Option<String> = None;
 
@@ -984,6 +1082,12 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             }
             "--max-input-bytes" => {
                 max_input_bytes = match parse_u64_flag(args, &mut i, arg) {
+                    Ok(v) => v,
+                    Err(c) => return c,
+                };
+            }
+            "--max-emitted-bytes" => {
+                max_emitted_bytes = match parse_u64_flag(args, &mut i, arg) {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
@@ -1042,6 +1146,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             diagnostic_only,
             max_depth,
             max_input_bytes,
+            max_emitted_bytes,
             chunk_size,
         };
         let res = for_each_bounded_line(reader, max_line_bytes, |raw_line| {
@@ -1100,7 +1205,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
         limits: ParserLimits {
             max_depth,
             max_total_input_bytes: max_input_bytes,
-            max_emitted_bytes: u64::MAX,
+            max_emitted_bytes,
             ..ParserLimits::default()
         },
         ..ParserConfig::default()
@@ -1117,6 +1222,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                 SchemaValidationMode::StrictFailClosed
             },
             retain_completed_values: false,
+            max_emitted_event_bytes: max_emitted_bytes,
             ..SchemaTrackerConfig::default()
         };
         let mut patcher = SchemaToolCallPatcher::new(schema, parser_cfg, tracker_cfg)
@@ -1164,15 +1270,11 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                     }
                     return EXIT_SYNTAX_OR_PROTOCOL;
                 }
-                let completed: Vec<String> = patcher
-                    .in_flight_state()
-                    .completed_pointers
-                    .into_iter()
-                    .collect();
+                let state = patcher.in_flight_state();
                 let mut out_bytes = Vec::new();
                 out_bytes.extend_from_slice(b"{\"status\":\"ok\",\"bytes\":");
                 write_u64_ascii(total_bytes, &mut out_bytes);
-                write_completed_pointers_field(&completed, &mut out_bytes);
+                write_completed_pointers_field(&state, &mut out_bytes);
                 out_bytes.extend_from_slice(b"}\n");
                 let stdout = io::stdout();
                 let mut lock = stdout.lock();
@@ -1189,6 +1291,7 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
             any_schema,
             SchemaTrackerConfig {
                 retain_completed_values: false,
+                max_emitted_event_bytes: max_emitted_bytes,
                 ..SchemaTrackerConfig::default()
             },
         );
@@ -1197,7 +1300,9 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
                 Ok(0) => break,
                 Ok(n) => match patcher.push(&buf[..n]) {
                     Ok(out) => {
-                        let _ = tracker.ingest_events(&out.events);
+                        if let Err(se) = tracker.ingest_events(&out.events) {
+                            return emit_schema_error_and_code(&se);
+                        }
                     }
                     Err(err) => return emit_parse_error_and_code(&err),
                 },
@@ -1210,16 +1315,14 @@ pub(crate) fn cmd_validate(args: &[String]) -> u8 {
         }
         match patcher.finish_with_events() {
             Ok((_, events, _)) => {
-                let _ = tracker.ingest_events(&events);
-                let completed: Vec<String> = tracker
-                    .in_flight_state(None)
-                    .completed_pointers
-                    .into_iter()
-                    .collect();
+                if let Err(se) = tracker.ingest_events(&events) {
+                    return emit_schema_error_and_code(&se);
+                }
+                let state = tracker.in_flight_state(None);
                 let mut out_bytes = Vec::new();
                 out_bytes.extend_from_slice(b"{\"status\":\"ok\",\"bytes\":");
                 write_u64_ascii(patcher.bytes_consumed(), &mut out_bytes);
-                write_completed_pointers_field(&completed, &mut out_bytes);
+                write_completed_pointers_field(&state, &mut out_bytes);
                 out_bytes.extend_from_slice(b"}\n");
                 let stdout = io::stdout();
                 let mut lock = stdout.lock();

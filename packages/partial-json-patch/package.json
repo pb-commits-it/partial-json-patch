@@ -1,7 +1,7 @@
 {
   "name": "partial-json-patch",
   "version": "0.2.0",
-  "description": "Zero-dependency streaming partial-JSON parser, RFC 6902 diff emitter, and strict SSE deframer",
+  "description": "Zero-dependency streaming partial-JSON parser, transactional RFC 6902/7396 patch & diff engine, schema-guided validator, and strict SSE deframer",
   "license": "MIT",
   "type": "module",
   "main": "./dist/src/index.js",

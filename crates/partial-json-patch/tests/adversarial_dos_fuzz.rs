@@ -9,11 +9,12 @@ use std::path::PathBuf;
 
 use partial_json_patch::{
     apply_full_patch, apply_merge_patch, decode_rfc6901_pointer, diff_rfc6902,
-    diff_rfc6902_with_stats, generate_merge_patch, parse_full_patch_json, ArrayShiftLimit,
-    DiffOptions, DuplicateKeyPolicy, ErrorCode, FullPatchEngine, FullPatchError, FullPatchLimits,
-    FullPatchOp, JsonNumber, JsonValue, MergePatchLimits, MergePatchNullPolicy, NumberMode,
-    OutputMode, ParserConfig, ParserLimits, PartialJsonPatcher, PatchOp, ReplayEngine, ReplayError,
-    ReplayLimits, RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaLimits, SchemaSpec,
+    diff_rfc6902_with_inverse, diff_rfc6902_with_stats, generate_merge_patch,
+    parse_full_patch_json, ArrayShiftLimit, DiffOptions, DuplicateKeyPolicy, ErrorCode,
+    FullPatchEngine, FullPatchError, FullPatchLimits, FullPatchOp, JsonNumber, JsonValue,
+    MergePatchLimits, MergePatchNullPolicy, NumberMode, OutputMode, ParserConfig, ParserLimits,
+    PartialJsonPatcher, PatchOp, ReplayEngine, ReplayError, ReplayLimits,
+    RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaLimits, SchemaSpec,
     SchemaToolCallError, SchemaToolCallPatcher, SchemaTrackerConfig, SchemaValidationMode,
     SchemaViolationCode, SseEnvelopeConfig, SseEofPolicy, SseJsonPatcher, StringEmitMode,
 };
@@ -360,7 +361,6 @@ fn copy_billion_laughs_churn_move_ping_pong_and_shift_bombs_deterministic_counte
                 max_depth: 64,
                 ..ReplayLimits::default()
             },
-            max_tx_cloned_bytes: 65_536,
             ..FullPatchLimits::default()
         },
     )
@@ -383,7 +383,7 @@ fn copy_billion_laughs_churn_move_ping_pong_and_shift_bombs_deterministic_counte
 
     // 2. Copy-overwrite churn: {"a": <64 KiB>, "b": 0} + 200 x copy /a -> /b, cap = 262_144.
     let churn_limits = FullPatchLimits {
-        max_tx_cloned_bytes: 262_144,
+        max_tx_cloned_bytes: Some(262_144),
         ..FullPatchLimits::default()
     };
     let mut m1 = BTreeMap::new();
@@ -579,6 +579,7 @@ fn linear_diff_depth_2048_schema_anyof_16x32_and_escape_pointer_amplification() 
             max_depth: 2_100,
             max_ops: 1_000,
             emit_test_guards: false,
+            ..DiffOptions::default()
         },
     )
     .unwrap();
@@ -664,6 +665,7 @@ fn linear_diff_depth_2048_schema_anyof_16x32_and_escape_pointer_amplification() 
             max_total_retained_value_bytes: 128,
             max_in_flight_value_bytes: 128,
             retained_value_overflow: RetainedValueOverflowPolicy::OmitValue,
+            ..SchemaTrackerConfig::default()
         },
     )
     .unwrap();
@@ -686,6 +688,7 @@ fn linear_diff_depth_2048_schema_anyof_16x32_and_escape_pointer_amplification() 
             max_total_retained_value_bytes: 128,
             max_in_flight_value_bytes: 128,
             retained_value_overflow: RetainedValueOverflowPolicy::FailClosed,
+            ..SchemaTrackerConfig::default()
         },
     )
     .unwrap();
@@ -852,7 +855,7 @@ fn deterministic_seeded_mutation_fuzzer_4000_iterations_zero_panics_and_fused_in
             max_depth: 16,
             max_replay_doc_bytes: 1024,
         },
-        max_tx_cloned_bytes: 1024,
+        max_tx_cloned_bytes: Some(1024),
         max_tx_cloned_nodes: 256,
         max_tx_traversal_nodes: 1024,
     };
@@ -943,4 +946,97 @@ fn deterministic_seeded_mutation_fuzzer_4000_iterations_zero_panics_and_fused_in
             }
         }
     }
+}
+
+#[test]
+fn long_key_pointer_amplification_fails_closed_in_diff_and_schema_and_bounds_completed_pointers() {
+    // Long-key shape: 60,000-char key with 10,000 array elements (~110 KiB JSON -> ~600 MiB if unbounded).
+    let long_key = "k".repeat(60_000);
+    let n = 10_000usize;
+    let from_arr: Vec<JsonValue> = (0..n)
+        .map(|i| JsonValue::Number(JsonNumber::U64(i as u64)))
+        .collect();
+    let to_arr: Vec<JsonValue> = (0..n)
+        .map(|i| JsonValue::Number(JsonNumber::U64((i + 1) as u64)))
+        .collect();
+    let mut from_map = BTreeMap::new();
+    from_map.insert(long_key.clone(), JsonValue::Array(from_arr));
+    let mut to_map = BTreeMap::new();
+    to_map.insert(long_key.clone(), JsonValue::Array(to_arr));
+    let from_doc = JsonValue::Object(from_map);
+    let to_doc = JsonValue::Object(to_map);
+
+    // 1. Default DiffOptions (256 MiB output budget) fails closed with MaxOutputBytesExceeded.
+    let err_default = diff_rfc6902(&from_doc, &to_doc, DiffOptions::default()).unwrap_err();
+    assert_eq!(err_default, FullPatchError::MaxOutputBytesExceeded);
+    assert!(err_default.is_limit_error());
+
+    // 2. Inverse + test guards fails closed even faster under tight custom budget.
+    let tight_opts = DiffOptions {
+        max_output_bytes: 1_048_576,
+        emit_test_guards: true,
+        ..DiffOptions::default()
+    };
+    let err_inv = diff_rfc6902_with_inverse(&from_doc, &to_doc, tight_opts).unwrap_err();
+    assert_eq!(err_inv, FullPatchError::MaxOutputBytesExceeded);
+
+    // 3. SchemaToolCallPatcher::with_defaults fails closed on cumulative schema-event bytes.
+    let any_schema = SchemaSpec::from_json_bytes(b"{}", SchemaLimits::default()).unwrap();
+    let mut json_buf = String::with_capacity(60_000 + n * 6 + 16);
+    json_buf.push_str("{\"");
+    json_buf.push_str(&long_key);
+    json_buf.push_str("\":[");
+    for i in 0..n {
+        if i > 0 {
+            json_buf.push(',');
+        }
+        json_buf.push_str(&i.to_string());
+    }
+    json_buf.push_str("]}");
+
+    let mut tool = SchemaToolCallPatcher::with_defaults(any_schema.clone());
+    let mut hit_event_cap = false;
+    for chunk in json_buf.as_bytes().chunks(4096) {
+        match tool.push(chunk) {
+            Ok(_) => {}
+            Err(SchemaToolCallError::Schema(SchemaError::MaxEmittedEventBytesExceeded)) => {
+                hit_event_cap = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error on long-key schema stream: {other}"),
+        }
+    }
+    assert!(
+        hit_event_cap,
+        "default SchemaToolCallPatcher must fail closed with MaxEmittedEventBytesExceeded"
+    );
+
+    // 4. Bounded completed_pointers sample stays capped <= 64 KiB on medium valid long-key arrays.
+    let med_key = "m".repeat(20_000);
+    let mut med_json = format!("{{\"{med_key}\":[");
+    for i in 0..200 {
+        if i > 0 {
+            med_json.push(',');
+        }
+        med_json.push_str(&i.to_string());
+    }
+    med_json.push_str("]}");
+    let mut med_tool = SchemaToolCallPatcher::with_defaults(any_schema);
+    med_tool.push(med_json.as_bytes()).unwrap();
+    med_tool.finish().unwrap();
+    let state = med_tool.in_flight_state();
+    assert!(state.completed_pointers_truncated);
+    assert_eq!(state.completed_count, 202);
+    let total_ptr_bytes: usize = state.completed_pointers.iter().map(String::len).sum();
+    assert!(total_ptr_bytes <= 65_536);
+
+    // 5. FullPatchLimits automatically derives clone byte cap from caller's max_replay_doc_bytes.
+    let derived_limits = FullPatchLimits {
+        replay: ReplayLimits {
+            max_replay_doc_bytes: 12_345,
+            ..ReplayLimits::default()
+        },
+        ..FullPatchLimits::default()
+    };
+    assert_eq!(derived_limits.effective_max_tx_cloned_bytes(), 12_345);
 }

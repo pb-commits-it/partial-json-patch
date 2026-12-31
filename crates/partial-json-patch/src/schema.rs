@@ -18,7 +18,8 @@ use crate::rfc_patch::{
     cmp_canonical_decimal, is_mathematical_integer, json_rfc6902_equals, CanonicalDecimal,
 };
 use crate::value::{
-    json_escaped_content_len, write_json_escaped_str, write_u64_ascii, JsonValue, VerifiedDocument,
+    json_escaped_content_len, write_json_escaped_str, write_u64_ascii, JsonNumber, JsonValue,
+    VerifiedDocument,
 };
 use crate::{
     DuplicateKeyPolicy, OutputMode, ParserConfig, ParserLimits, PartialJsonPatcher, StringEmitMode,
@@ -199,6 +200,7 @@ pub enum SchemaError {
     AnyOfBranchLimitExceeded,
     DuplicateKeysMustBeRejected,
     MaxDocBytesExceeded,
+    MaxEmittedEventBytesExceeded,
     StrictViolation {
         violation: SchemaViolation,
         partial_events: Vec<SchemaEvent>,
@@ -215,6 +217,7 @@ impl SchemaError {
             Self::AnyOfBranchLimitExceeded => "AnyOfBranchLimitExceeded",
             Self::DuplicateKeysMustBeRejected => "DuplicateKeysMustBeRejected",
             Self::MaxDocBytesExceeded => "MaxDocBytesExceeded",
+            Self::MaxEmittedEventBytesExceeded => "MaxEmittedEventBytesExceeded",
             Self::StrictViolation { violation, .. } => violation.code.as_str(),
             Self::AlreadyFailed => "AlreadyFailed",
         }
@@ -227,6 +230,7 @@ impl SchemaError {
                 | Self::SchemaNodeLimitExceeded
                 | Self::AnyOfBranchLimitExceeded
                 | Self::MaxDocBytesExceeded
+                | Self::MaxEmittedEventBytesExceeded
                 | Self::StrictViolation {
                     violation: SchemaViolation {
                         code: SchemaViolationCode::RetainedValueBudgetExceeded,
@@ -254,6 +258,9 @@ impl fmt::Display for SchemaError {
                 )
             }
             Self::MaxDocBytesExceeded => write!(f, "max_doc_bytes exceeded during completion"),
+            Self::MaxEmittedEventBytesExceeded => {
+                write!(f, "max_emitted_event_bytes exceeded")
+            }
             Self::StrictViolation { violation, .. } => {
                 write!(
                     f,
@@ -297,6 +304,92 @@ impl fmt::Display for SchemaToolCallError {
 
 impl std::error::Error for SchemaToolCallError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ExactId(usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExactNode {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    String(String),
+    Array(Vec<ExactId>),
+    Object(BTreeMap<String, ExactId>),
+}
+
+/// Iteratively compiles a `JsonValue` into the flat `exact_nodes` arena so
+/// `const` and `enum` matching can run incrementally without retaining values.
+fn intern_exact_value_iter(root: &JsonValue, pool: &mut Vec<ExactNode>) -> ExactId {
+    enum Step<'a> {
+        Enter(&'a JsonValue),
+        FinishArray(usize),
+        FinishObject(Vec<String>),
+    }
+
+    let mut stack: Vec<Step<'_>> = vec![Step::Enter(root)];
+    let mut built: Vec<ExactId> = Vec::new();
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(v) => match v {
+                JsonValue::Null => {
+                    let id = ExactId(pool.len());
+                    pool.push(ExactNode::Null);
+                    built.push(id);
+                }
+                JsonValue::Bool(b) => {
+                    let id = ExactId(pool.len());
+                    pool.push(ExactNode::Bool(*b));
+                    built.push(id);
+                }
+                JsonValue::Number(n) => {
+                    let id = ExactId(pool.len());
+                    pool.push(ExactNode::Number(n.clone()));
+                    built.push(id);
+                }
+                JsonValue::String(s) => {
+                    let id = ExactId(pool.len());
+                    pool.push(ExactNode::String(s.clone()));
+                    built.push(id);
+                }
+                JsonValue::Array(items) => {
+                    stack.push(Step::FinishArray(items.len()));
+                    for item in items.iter().rev() {
+                        stack.push(Step::Enter(item));
+                    }
+                }
+                JsonValue::Object(map) => {
+                    let keys: Vec<String> = map.keys().cloned().collect();
+                    stack.push(Step::FinishObject(keys));
+                    for val in map.values().rev() {
+                        stack.push(Step::Enter(val));
+                    }
+                }
+            },
+            Step::FinishArray(len) => {
+                let split = built.len() - len;
+                let items = built.split_off(split);
+                let id = ExactId(pool.len());
+                pool.push(ExactNode::Array(items));
+                built.push(id);
+            }
+            Step::FinishObject(keys) => {
+                let split = built.len() - keys.len();
+                let child_ids = built.split_off(split);
+                let mut map = BTreeMap::new();
+                for (k, cid) in keys.into_iter().zip(child_ids) {
+                    map.insert(k, cid);
+                }
+                let id = ExactId(pool.len());
+                pool.push(ExactNode::Object(map));
+                built.push(id);
+            }
+        }
+    }
+
+    built.pop().expect("exact root interned")
+}
+
 /// Compiled, flat-arena JSON Schema specification with precomputed transitive
 /// `anyOf` expansions bounded by `max_schema_nodes`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +398,8 @@ pub struct SchemaSpec {
     root: NodeId,
     expanded: Vec<Vec<NodeId>>,
     max_schema_nodes: usize,
+    exact_nodes: Vec<ExactNode>,
+    node_exact_roots: Vec<Vec<ExactId>>,
 }
 
 const PURE_METADATA_KEYWORDS: &[&str] = &[
@@ -934,11 +1029,42 @@ impl SchemaSpec {
             expanded.push(leaves);
         }
 
+        // Precompute flat exact-value trees for `const` and `enum` nodes iteratively.
+        let mut exact_nodes: Vec<ExactNode> = Vec::new();
+        let mut node_exact_roots: Vec<Vec<ExactId>> = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            match node {
+                SchemaNode::Const { value, .. } => {
+                    node_exact_roots.push(vec![intern_exact_value_iter(value, &mut exact_nodes)]);
+                }
+                SchemaNode::Enum { values, .. } => {
+                    let mut ids = Vec::with_capacity(values.len());
+                    for v in values {
+                        ids.push(intern_exact_value_iter(v, &mut exact_nodes));
+                    }
+                    node_exact_roots.push(ids);
+                }
+                SchemaNode::String {
+                    enum_values: Some(values),
+                    ..
+                } => {
+                    let mut ids = Vec::with_capacity(values.len());
+                    for v in values {
+                        ids.push(intern_exact_value_iter(v, &mut exact_nodes));
+                    }
+                    node_exact_roots.push(ids);
+                }
+                _ => node_exact_roots.push(Vec::new()),
+            }
+        }
+
         Ok(Self {
             nodes,
             root,
             expanded,
             max_schema_nodes: limits.max_schema_nodes,
+            exact_nodes,
+            node_exact_roots,
         })
     }
 
@@ -971,6 +1097,16 @@ impl SchemaSpec {
     pub fn is_any_of(&self, id: NodeId) -> bool {
         matches!(self.nodes[id.0], SchemaNode::AnyOf { .. })
     }
+
+    #[inline]
+    fn exact_node(&self, id: ExactId) -> &ExactNode {
+        &self.exact_nodes[id.0]
+    }
+
+    #[inline]
+    fn node_exact_roots(&self, id: NodeId) -> &[ExactId] {
+        &self.node_exact_roots[id.0]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -991,6 +1127,14 @@ pub enum RetainedValueOverflowPolicy {
     FailClosed,
 }
 
+/// Default cumulative schema-event wire-byte budget (256 MiB, aligned with
+/// [`ParserLimits::max_emitted_bytes`]).
+pub const DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES: u64 = 268_435_456;
+/// Default maximum number of completed pointers retained in [`InFlightState`].
+pub const DEFAULT_MAX_COMPLETED_POINTERS: usize = 1_024;
+/// Default maximum cumulative UTF-8 bytes of completed pointers retained in [`InFlightState`].
+pub const DEFAULT_MAX_COMPLETED_POINTER_BYTES: usize = 65_536;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaTrackerConfig {
     pub validation_mode: SchemaValidationMode,
@@ -999,6 +1143,12 @@ pub struct SchemaTrackerConfig {
     pub max_total_retained_value_bytes: usize,
     pub max_in_flight_value_bytes: usize,
     pub retained_value_overflow: RetainedValueOverflowPolicy,
+    /// Cumulative canonical JSON wire-byte cap across all emitted [`SchemaEvent`]s.
+    pub max_emitted_event_bytes: u64,
+    /// Maximum completed JSON Pointers retained in [`InFlightState`].
+    pub max_completed_pointers: usize,
+    /// Maximum cumulative UTF-8 bytes of completed JSON Pointers retained in [`InFlightState`].
+    pub max_completed_pointer_bytes: usize,
 }
 
 impl Default for SchemaTrackerConfig {
@@ -1010,6 +1160,9 @@ impl Default for SchemaTrackerConfig {
             max_total_retained_value_bytes: 16_777_216, // 16 MiB
             max_in_flight_value_bytes: 16_777_216,      // 16 MiB
             retained_value_overflow: RetainedValueOverflowPolicy::OmitValue,
+            max_emitted_event_bytes: DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
+            max_completed_pointers: DEFAULT_MAX_COMPLETED_POINTERS,
+            max_completed_pointer_bytes: DEFAULT_MAX_COMPLETED_POINTER_BYTES,
         }
     }
 }
@@ -1109,13 +1262,29 @@ impl SchemaEvent {
     }
 }
 
+/// Live post-pruning candidate and failure snapshot of one open tracker frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveFrameState {
+    pub slot: ParentSlot,
+    pub kind: ValueKind,
+    pub active_nodes: Vec<NodeId>,
+    pub failed: bool,
+}
+
 /// Live in-flight tracking metadata preventing defaults from clobbering active
-/// streaming fields or mistaking partial strings for completed fields.
+/// streaming fields, mistaking partial strings for completed fields, or
+/// injecting defaults into pruned `anyOf` branches or failed objects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InFlightState {
     pub active_pointer: Option<String>,
-    pub partial_string_pointers: BTreeSet<String>,
-    pub completed_pointers: BTreeSet<String>,
+    pub partial_string_pointer: Option<String>,
+    pub completed_pointers: Vec<String>,
+    pub completed_count: usize,
+    pub completed_pointers_truncated: bool,
+    pub live_frames: Vec<LiveFrameState>,
+    pub root_completed: bool,
+    pub root_failed: bool,
+    pub root_active_nodes: Vec<NodeId>,
 }
 
 /// Output of [`complete_provisional_with_schema`].
@@ -1210,9 +1379,96 @@ impl ValueBuilder {
     }
 }
 
+struct StringExactMatcher {
+    buf: String,
+    max_len: usize,
+    exceeded: bool,
+}
+
+impl StringExactMatcher {
+    fn new(max_len: usize) -> Self {
+        Self {
+            buf: String::new(),
+            max_len,
+            exceeded: false,
+        }
+    }
+
+    fn push_str(&mut self, delta: &str) {
+        if self.exceeded || delta.is_empty() {
+            return;
+        }
+        if self.buf.len().saturating_add(delta.len()) <= self.max_len {
+            self.buf.push_str(delta);
+        } else {
+            self.exceeded = true;
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+        }
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        !self.exceeded && self.buf == target
+    }
+}
+
+fn exact_node_accepts_kind(node: &ExactNode, kind: ValueKind) -> bool {
+    matches!(
+        (kind, node),
+        (ValueKind::String, ExactNode::String(_))
+            | (ValueKind::Array, ExactNode::Array(_))
+            | (ValueKind::Object, ExactNode::Object(_))
+    )
+}
+
+fn exact_node_matches_scalar(node: &ExactNode, val: &JsonValue) -> bool {
+    match (node, val) {
+        (ExactNode::Null, JsonValue::Null) => true,
+        (ExactNode::Bool(a), JsonValue::Bool(b)) => a == b,
+        (ExactNode::Number(a), JsonValue::Number(b)) => {
+            json_rfc6902_equals(&JsonValue::Number(a.clone()), &JsonValue::Number(b.clone()))
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn ascii_usize_len(mut n: usize) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0usize;
+    while n > 0 {
+        digits += 1;
+        n /= 10;
+    }
+    digits
+}
+
+#[inline]
+fn slot_escaped_pointer_len(slot: &ParentSlot) -> usize {
+    match slot {
+        ParentSlot::Root => 0,
+        ParentSlot::ObjectKey(k) => {
+            let mut len = 1usize; // leading '/'
+            for b in k.bytes() {
+                len += match b {
+                    b'~' | b'/' => 2,
+                    b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+                    0x00..=0x1F => 6,
+                    _ => 1,
+                };
+            }
+            len
+        }
+        ParentSlot::ArrayIndex(idx) => 1usize.saturating_add(ascii_usize_len(*idx)),
+    }
+}
+
 struct TrackerFrame {
     id: u64,
     pointer: String,
+    pointer_escaped_len: usize,
     slot: ParentSlot,
     kind: ValueKind,
     active_nodes: BTreeSet<NodeId>,
@@ -1222,6 +1478,7 @@ struct TrackerFrame {
     any_of_emitted: bool,
     // Object-specific
     seen_keys: HashSet<String>,
+    duplicate_key_seen: bool,
     completed_required: BTreeSet<String>,
     required_ready_emitted: bool,
     // Array-specific
@@ -1230,8 +1487,10 @@ struct TrackerFrame {
     // String-specific
     char_len: usize,
     string_too_long_emitted: bool,
-    // Validation-only string copy when Const/Enum active and retention disabled
-    validation_string: Option<String>,
+    // Retention-independent incremental const/enum exact-value state
+    exact_active: BTreeSet<ExactId>,
+    parent_exact_map: BTreeMap<ExactId, ExactId>,
+    exact_string_matcher: Option<StringExactMatcher>,
     // Retained value builder
     builder: Option<ValueBuilder>,
 }
@@ -1447,8 +1706,14 @@ pub struct SchemaStreamTracker {
     frames: Vec<TrackerFrame>,
     in_flight_bytes: usize,
     total_retained_bytes: usize,
-    partial_string_pointers: BTreeSet<String>,
-    completed_pointers: BTreeSet<String>,
+    emitted_event_bytes: u64,
+    completed_pointers: Vec<String>,
+    completed_pointers_bytes: usize,
+    completed_count: usize,
+    completed_pointers_truncated: bool,
+    root_completed: bool,
+    root_failed: bool,
+    root_active_nodes: Vec<NodeId>,
     fused: bool,
 }
 
@@ -1467,8 +1732,14 @@ impl SchemaStreamTracker {
             frames: Vec::new(),
             in_flight_bytes: 0,
             total_retained_bytes: 0,
-            partial_string_pointers: BTreeSet::new(),
-            completed_pointers: BTreeSet::new(),
+            emitted_event_bytes: 0,
+            completed_pointers: Vec::new(),
+            completed_pointers_bytes: 0,
+            completed_count: 0,
+            completed_pointers_truncated: false,
+            root_completed: false,
+            root_failed: false,
+            root_active_nodes: Vec::new(),
             fused: false,
         }
     }
@@ -1485,11 +1756,43 @@ impl SchemaStreamTracker {
         self.in_flight_bytes
     }
 
+    pub fn emitted_event_bytes(&self) -> u64 {
+        self.emitted_event_bytes
+    }
+
+    pub fn completed_count(&self) -> usize {
+        self.completed_count
+    }
+
     pub fn in_flight_state(&self, active_pointer: Option<String>) -> InFlightState {
+        let partial_string_pointer = self
+            .frames
+            .last()
+            .filter(|f| f.kind == ValueKind::String)
+            .map(|f| f.pointer.clone());
+        let mut completed_pointers = self.completed_pointers.clone();
+        completed_pointers.sort();
+        completed_pointers.dedup();
+        let live_frames = self
+            .frames
+            .iter()
+            .map(|f| LiveFrameState {
+                slot: f.slot.clone(),
+                kind: f.kind,
+                active_nodes: f.active_nodes.iter().copied().collect(),
+                failed: f.failed,
+            })
+            .collect();
         InFlightState {
             active_pointer,
-            partial_string_pointers: self.partial_string_pointers.clone(),
-            completed_pointers: self.completed_pointers.clone(),
+            partial_string_pointer,
+            completed_pointers,
+            completed_count: self.completed_count,
+            completed_pointers_truncated: self.completed_pointers_truncated,
+            live_frames,
+            root_completed: self.root_completed,
+            root_failed: self.root_failed,
+            root_active_nodes: self.root_active_nodes.clone(),
         }
     }
 
@@ -1506,9 +1809,41 @@ impl SchemaStreamTracker {
         self.frames.clear();
         self.in_flight_bytes = 0;
         self.total_retained_bytes = 0;
-        self.partial_string_pointers.clear();
+        self.emitted_event_bytes = 0;
         self.completed_pointers.clear();
+        self.completed_pointers_bytes = 0;
+        self.completed_count = 0;
+        self.completed_pointers_truncated = false;
+        self.root_completed = false;
+        self.root_failed = false;
+        self.root_active_nodes.clear();
         self.fused = false;
+    }
+
+    fn charge_event_bytes(&mut self, delta: usize) -> Result<(), SchemaError> {
+        let next = self.emitted_event_bytes.saturating_add(delta as u64);
+        if next > self.cfg.max_emitted_event_bytes {
+            self.fused = true;
+            return Err(SchemaError::MaxEmittedEventBytesExceeded);
+        }
+        self.emitted_event_bytes = next;
+        Ok(())
+    }
+
+    fn record_completed_pointer(&mut self, pointer: &str) {
+        self.completed_count = self.completed_count.saturating_add(1);
+        if self.completed_pointers_truncated {
+            return;
+        }
+        let next_bytes = self.completed_pointers_bytes.saturating_add(pointer.len());
+        if self.completed_pointers.len() >= self.cfg.max_completed_pointers
+            || next_bytes > self.cfg.max_completed_pointer_bytes
+        {
+            self.completed_pointers_truncated = true;
+            return;
+        }
+        self.completed_pointers_bytes = next_bytes;
+        self.completed_pointers.push(pointer.to_owned());
     }
 
     fn outermost_any_of_idx(&self) -> Option<usize> {
@@ -1526,6 +1861,11 @@ impl SchemaStreamTracker {
         detail: String,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
+        let wire_bytes = 55usize
+            .saturating_add(json_escaped_content_len(&pointer))
+            .saturating_add(code.as_str().len())
+            .saturating_add(json_escaped_content_len(&detail));
+        self.charge_event_bytes(wire_bytes)?;
         let ev = SchemaEvent::Violation {
             pointer: pointer.clone(),
             code,
@@ -1667,33 +2007,53 @@ impl SchemaStreamTracker {
     }
 
     /// Evaluates `RequiredFieldsReady` strictly AFTER child-to-parent pruning.
-    fn maybe_emit_required_fields_ready(&mut self, frame_idx: usize, out: &mut Vec<SchemaEvent>) {
-        let frame = &mut self.frames[frame_idx];
-        if frame.kind != ValueKind::Object || frame.failed || frame.required_ready_emitted {
-            return;
-        }
-        // Must have exactly one viable Object candidate (and zero ambiguity from other candidates).
-        if frame.active_nodes.len() != 1 {
-            return;
-        }
-        let &only_id = frame.active_nodes.iter().next().expect("len == 1");
-        let SchemaNode::Object { required, .. } = self.schema.node(only_id) else {
-            return;
-        };
-        if required.is_empty() {
-            return;
-        }
-        if required
-            .iter()
-            .all(|req| frame.completed_required.contains(req))
-        {
-            frame.required_ready_emitted = true;
+    fn maybe_emit_required_fields_ready(
+        &mut self,
+        frame_idx: usize,
+        out: &mut Vec<SchemaEvent>,
+    ) -> Result<(), SchemaError> {
+        let (ptr_esc_len, pointer, satisfied) = {
+            let frame = &self.frames[frame_idx];
+            if frame.kind != ValueKind::Object || frame.failed || frame.required_ready_emitted {
+                return Ok(());
+            }
+            if frame.active_nodes.len() != 1 {
+                return Ok(());
+            }
+            let &only_id = frame.active_nodes.iter().next().expect("len == 1");
+            let SchemaNode::Object { required, .. } = self.schema.node(only_id) else {
+                return Ok(());
+            };
+            if required.is_empty() {
+                return Ok(());
+            }
+            if !required
+                .iter()
+                .all(|req| frame.completed_required.contains(req))
+            {
+                return Ok(());
+            }
             let satisfied: Vec<String> = required.iter().cloned().collect();
-            out.push(SchemaEvent::RequiredFieldsReady {
-                pointer: frame.pointer.clone(),
-                satisfied,
-            });
+            (frame.pointer_escaped_len, frame.pointer.clone(), satisfied)
+        };
+
+        let mut sat_bytes = 0usize;
+        for (idx, k) in satisfied.iter().enumerate() {
+            if idx > 0 {
+                sat_bytes = sat_bytes.saturating_add(1);
+            }
+            sat_bytes = sat_bytes
+                .saturating_add(2)
+                .saturating_add(json_escaped_content_len(k));
         }
+        self.charge_event_bytes(
+            60usize
+                .saturating_add(ptr_esc_len)
+                .saturating_add(sat_bytes),
+        )?;
+        self.frames[frame_idx].required_ready_emitted = true;
+        out.push(SchemaEvent::RequiredFieldsReady { pointer, satisfied });
+        Ok(())
     }
 
     fn drop_builder_and_ancestors(&mut self, from_idx: usize) {
@@ -1707,7 +2067,6 @@ impl SchemaStreamTracker {
     fn enter_child_from_parent(
         &mut self,
         slot: &ParentSlot,
-        child_ptr: &str,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<ChildEntry, SchemaError> {
         if self.frames.is_empty() {
@@ -1730,8 +2089,10 @@ impl SchemaStreamTracker {
             ParentSlot::ObjectKey(k) => {
                 if !self.frames[parent_idx].seen_keys.insert(k.to_string()) {
                     self.frames[parent_idx].failed = true;
+                    self.frames[parent_idx].duplicate_key_seen = true;
+                    let child_ptr = child_pointer_from_slot(&self.frames[parent_idx].pointer, slot);
                     self.emit_violation(
-                        child_ptr.to_owned(),
+                        child_ptr,
                         SchemaViolationCode::DuplicateKey,
                         "duplicate object key".to_owned(),
                         out,
@@ -1844,8 +2205,9 @@ impl SchemaStreamTracker {
                 // Outside any enclosing anyOf: report specific violation and keep parent candidate!
                 self.frames[parent_idx].failed = true;
                 if unknown_prop_hit {
+                    let child_ptr = child_pointer_from_slot(&self.frames[parent_idx].pointer, slot);
                     self.emit_violation(
-                        child_ptr.to_owned(),
+                        child_ptr,
                         SchemaViolationCode::UnknownProperty,
                         "additional property not allowed".to_owned(),
                         out,
@@ -1956,6 +2318,17 @@ impl SchemaStreamTracker {
         kind: ValueKind,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
+        let parent_esc_len = self
+            .frames
+            .last()
+            .map(|f| f.pointer_escaped_len)
+            .unwrap_or(0);
+        let pointer_escaped_len = parent_esc_len.saturating_add(slot_escaped_pointer_len(slot));
+        let started_wire = 53usize
+            .saturating_add(pointer_escaped_len)
+            .saturating_add(kind.as_str().len());
+        self.charge_event_bytes(started_wire)?;
+
         let parent_ptr = self.frames.last().map(|f| f.pointer.as_str()).unwrap_or("");
         let pointer = child_pointer_from_slot(parent_ptr, slot);
 
@@ -1963,16 +2336,13 @@ impl SchemaStreamTracker {
             pointer: pointer.clone(),
             value_kind: kind,
         });
-        if kind == ValueKind::String {
-            self.partial_string_pointers.insert(pointer.clone());
-        }
 
         let ChildEntry {
             active: initial_active,
             from_any_of,
             parent_child_map,
             parent_already_failed,
-        } = self.enter_child_from_parent(slot, &pointer, out)?;
+        } = self.enter_child_from_parent(slot, out)?;
 
         // Filter candidates by container ValueKind.
         let mut surviving: BTreeSet<NodeId> = BTreeSet::new();
@@ -2050,20 +2420,55 @@ impl SchemaStreamTracker {
             self.propagate_child_survival(parent_idx, &parent_child_map, &surviving, slot, out)?;
         }
 
-        // Initialize in-flight value builder if retention is enabled.
-        let need_val_string = kind == ValueKind::String
-            && surviving.iter().any(|&nid| {
-                matches!(
-                    self.schema.node(nid),
-                    SchemaNode::Const { .. }
-                        | SchemaNode::Enum { .. }
-                        | SchemaNode::String {
-                            enum_values: Some(_),
-                            ..
+        // Advance retention-independent incremental `const`/`enum` exact-value state.
+        let mut exact_active: BTreeSet<ExactId> = BTreeSet::new();
+        let mut parent_exact_map: BTreeMap<ExactId, ExactId> = BTreeMap::new();
+        if let Some(parent) = self.frames.last_mut() {
+            if !parent.exact_active.is_empty() {
+                let mut next_parent_exact: BTreeSet<ExactId> = BTreeSet::new();
+                for &peid in &parent.exact_active {
+                    let child_eid_opt = match (slot, self.schema.exact_node(peid)) {
+                        (ParentSlot::ObjectKey(k), ExactNode::Object(map)) => {
+                            map.get(k.as_ref()).copied()
                         }
-                )
-            });
+                        (ParentSlot::ArrayIndex(idx), ExactNode::Array(items)) => {
+                            items.get(*idx).copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(ceid) = child_eid_opt {
+                        if exact_node_accepts_kind(self.schema.exact_node(ceid), kind) {
+                            next_parent_exact.insert(peid);
+                            parent_exact_map.insert(peid, ceid);
+                            exact_active.insert(ceid);
+                        }
+                    }
+                }
+                parent.exact_active = next_parent_exact;
+            }
+        }
+        for &nid in &surviving {
+            for &eid in self.schema.node_exact_roots(nid) {
+                if exact_node_accepts_kind(self.schema.exact_node(eid), kind) {
+                    exact_active.insert(eid);
+                }
+            }
+        }
+        let exact_string_matcher = if kind == ValueKind::String && !exact_active.is_empty() {
+            let max_len = exact_active
+                .iter()
+                .filter_map(|&eid| match self.schema.exact_node(eid) {
+                    ExactNode::String(s) => Some(s.len()),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            Some(StringExactMatcher::new(max_len))
+        } else {
+            None
+        };
 
+        // Initialize in-flight value builder if retention is enabled.
         let builder = if self.cfg.retain_completed_values {
             if 2 <= self.cfg.max_tracked_value_bytes
                 && self.in_flight_bytes.saturating_add(2) <= self.cfg.max_in_flight_value_bytes
@@ -2101,15 +2506,10 @@ impl SchemaStreamTracker {
             None
         };
 
-        let validation_string = if need_val_string && builder.is_none() {
-            Some(String::new())
-        } else {
-            None
-        };
-
         self.frames.push(TrackerFrame {
             id,
             pointer,
+            pointer_escaped_len,
             slot: slot.clone(),
             kind,
             active_nodes: surviving,
@@ -2118,13 +2518,16 @@ impl SchemaStreamTracker {
             failed,
             any_of_emitted,
             seen_keys: HashSet::new(),
+            duplicate_key_seen: false,
             completed_required: BTreeSet::new(),
             required_ready_emitted: false,
             item_count: 0,
             array_too_long_emitted: false,
             char_len: 0,
             string_too_long_emitted: false,
-            validation_string,
+            exact_active,
+            parent_exact_map,
+            exact_string_matcher,
             builder,
         });
 
@@ -2141,15 +2544,26 @@ impl SchemaStreamTracker {
             return Ok(());
         };
         debug_assert_eq!(self.frames[frame_idx].id, id);
-        let pointer = self.frames[frame_idx].pointer.clone();
 
+        let delta_esc = json_escaped_content_len(delta);
+        let ptr_esc_len = self.frames[frame_idx].pointer_escaped_len;
+        let delta_wire = 53usize
+            .saturating_add(ptr_esc_len)
+            .saturating_add(delta_esc);
+        self.charge_event_bytes(delta_wire)?;
+
+        let pointer = self.frames[frame_idx].pointer.clone();
         out.push(SchemaEvent::FieldStringDelta {
             pointer: pointer.clone(),
             delta: delta.to_owned(),
         });
 
-        // Update retained builder / validation string under in-flight cap.
-        let delta_esc = json_escaped_content_len(delta);
+        // Update bounded exact-string matcher independent of value retention.
+        if let Some(matcher) = &mut self.frames[frame_idx].exact_string_matcher {
+            matcher.push_str(delta);
+        }
+
+        // Update retained builder under in-flight cap.
         let mut overflow = false;
         if let Some(ValueBuilder::String { buf, tracked_bytes }) =
             &mut self.frames[frame_idx].builder
@@ -2174,11 +2588,6 @@ impl SchemaStreamTracker {
                     "aggregate retained value budget exceeded".to_owned(),
                     out,
                 )?;
-            }
-        }
-        if let Some(vbuf) = &mut self.frames[frame_idx].validation_string {
-            if vbuf.len().saturating_add(delta.len()) <= self.cfg.max_in_flight_value_bytes {
-                vbuf.push_str(delta);
             }
         }
 
@@ -2261,18 +2670,63 @@ impl SchemaStreamTracker {
         value: &JsonValue,
         out: &mut Vec<SchemaEvent>,
     ) -> Result<(), SchemaError> {
-        let parent_ptr = self.frames.last().map(|f| f.pointer.as_str()).unwrap_or("");
-        let pointer = child_pointer_from_slot(parent_ptr, slot);
+        let parent_esc_len = self
+            .frames
+            .last()
+            .map(|f| f.pointer_escaped_len)
+            .unwrap_or(0);
+        let ptr_esc_len = parent_esc_len.saturating_add(slot_escaped_pointer_len(slot));
 
         let ChildEntry {
             active: initial_active,
             from_any_of,
             parent_child_map,
             parent_already_failed,
-        } = self.enter_child_from_parent(slot, &pointer, out)?;
+        } = self.enter_child_from_parent(slot, out)?;
+
+        // Update parent's retention-independent exact-value candidates.
+        if let Some(parent) = self.frames.last_mut() {
+            if !parent.exact_active.is_empty() {
+                let mut next_parent_exact: BTreeSet<ExactId> = BTreeSet::new();
+                for &peid in &parent.exact_active {
+                    let child_eid_opt = match (slot, self.schema.exact_node(peid)) {
+                        (ParentSlot::ObjectKey(k), ExactNode::Object(map)) => {
+                            map.get(k.as_ref()).copied()
+                        }
+                        (ParentSlot::ArrayIndex(idx), ExactNode::Array(items)) => {
+                            items.get(*idx).copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(ceid) = child_eid_opt {
+                        if exact_node_matches_scalar(self.schema.exact_node(ceid), value) {
+                            next_parent_exact.insert(peid);
+                        }
+                    }
+                }
+                parent.exact_active = next_parent_exact;
+            }
+        }
+
+        // Preflight event byte budget BEFORE allocating the child pointer string.
+        let val_bytes = value.canonical_utf8_len();
+        let will_retain_emitted = self.cfg.retain_completed_values
+            && val_bytes <= self.cfg.max_tracked_value_bytes
+            && self.total_retained_bytes.saturating_add(val_bytes)
+                <= self.cfg.max_total_retained_value_bytes;
+        let completed_wire = if will_retain_emitted {
+            48usize
+                .saturating_add(ptr_esc_len)
+                .saturating_add(val_bytes)
+        } else {
+            60usize.saturating_add(ptr_esc_len)
+        };
+        self.charge_event_bytes(completed_wire)?;
+
+        let parent_ptr = self.frames.last().map(|f| f.pointer.as_str()).unwrap_or("");
+        let pointer = child_pointer_from_slot(parent_ptr, slot);
 
         // Retain value under per-value, in-flight, and aggregate budgets.
-        let val_bytes = value.canonical_utf8_len();
         if let Some(parent_idx) = self.frames.len().checked_sub(1) {
             self.attach_completed_to_parent(parent_idx, slot, value, val_bytes, &pointer, out)?;
         }
@@ -2281,9 +2735,14 @@ impl SchemaStreamTracker {
             pointer: pointer.clone(),
             value: emitted_val,
         });
-        self.completed_pointers.insert(pointer.clone());
+        self.record_completed_pointer(&pointer);
 
         if parent_already_failed || initial_active.is_empty() {
+            if self.frames.is_empty() {
+                self.root_completed = true;
+                self.root_failed = parent_already_failed;
+                self.root_active_nodes.clear();
+            }
             return Ok(());
         }
 
@@ -2300,6 +2759,12 @@ impl SchemaStreamTracker {
                     }
                 }
             }
+        }
+
+        if self.frames.is_empty() {
+            self.root_completed = true;
+            self.root_failed = surviving.is_empty();
+            self.root_active_nodes = surviving.iter().copied().collect();
         }
 
         let has_outer_any_of =
@@ -2333,7 +2798,7 @@ impl SchemaStreamTracker {
             }
         } else if let Some(parent_idx) = self.frames.len().checked_sub(1) {
             self.propagate_child_survival(parent_idx, &parent_child_map, &surviving, slot, out)?;
-            self.maybe_emit_required_fields_ready(parent_idx, out);
+            self.maybe_emit_required_fields_ready(parent_idx, out)?;
         }
 
         Ok(())
@@ -2345,22 +2810,12 @@ impl SchemaStreamTracker {
         };
         debug_assert_eq!(frame.id, id);
 
-        if frame.kind == ValueKind::String {
-            self.partial_string_pointers.remove(&frame.pointer);
-        }
-
         // Extract built value (releasing its in-flight bytes) and attach to parent builder.
         let built_pair = frame.builder.map(|b| {
             let (v, bytes) = b.into_json_value();
             self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
             (v, bytes)
         });
-
-        let val_for_checks: Option<JsonValue> = match (&built_pair, &frame.validation_string) {
-            (Some((v, _)), _) => Some(v.clone()),
-            (None, Some(s)) => Some(JsonValue::String(s.clone())),
-            (None, None) => None,
-        };
 
         if let Some(parent_idx) = self.frames.len().checked_sub(1) {
             if let Some((ref v, bytes)) = built_pair {
@@ -2382,11 +2837,50 @@ impl SchemaStreamTracker {
             None => None,
         };
 
+        let completed_wire = match &emitted_val {
+            Some(v) => 48usize
+                .saturating_add(frame.pointer_escaped_len)
+                .saturating_add(v.canonical_utf8_len()),
+            None => 60usize.saturating_add(frame.pointer_escaped_len),
+        };
+        self.charge_event_bytes(completed_wire)?;
+
         out.push(SchemaEvent::FieldCompleted {
             pointer: frame.pointer.clone(),
             value: emitted_val,
         });
-        self.completed_pointers.insert(frame.pointer.clone());
+        self.record_completed_pointer(&frame.pointer);
+
+        // Finalize retention-independent exact-value matches and propagate to parent.
+        let mut surviving_exact: BTreeSet<ExactId> = BTreeSet::new();
+        for &eid in &frame.exact_active {
+            let matched = match (frame.kind, self.schema.exact_node(eid)) {
+                (ValueKind::String, ExactNode::String(target)) => frame
+                    .exact_string_matcher
+                    .as_ref()
+                    .is_some_and(|m| m.matches(target)),
+                (ValueKind::Array, ExactNode::Array(items)) => frame.item_count == items.len(),
+                (ValueKind::Object, ExactNode::Object(map)) => {
+                    !frame.duplicate_key_seen
+                        && frame.seen_keys.len() == map.len()
+                        && map.keys().all(|k| frame.seen_keys.contains(k))
+                }
+                _ => false,
+            };
+            if matched {
+                surviving_exact.insert(eid);
+            }
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            if !parent.exact_active.is_empty() {
+                parent.exact_active.retain(|peid| {
+                    frame
+                        .parent_exact_map
+                        .get(peid)
+                        .is_some_and(|ceid| surviving_exact.contains(ceid))
+                });
+            }
+        }
 
         // Finalize surviving candidates for this closing container/string.
         let has_outer_any_of =
@@ -2430,17 +2924,23 @@ impl SchemaStreamTracker {
                                 // Already emitted mid-string for non-anyOf.
                             }
                         }
-                        if ok {
-                            if let (Some(enums), Some(ref sv)) = (enum_values, &val_for_checks) {
-                                if !enums.iter().any(|ev| json_rfc6902_equals(sv, ev)) {
-                                    ok = false;
-                                    if !in_any_of {
-                                        leaf_violations.push((
-                                            frame.pointer.clone(),
-                                            SchemaViolationCode::EnumMismatch,
-                                            "value not in enum".to_owned(),
-                                        ));
-                                    }
+                        if frame.failed && !in_any_of {
+                            ok = false;
+                        }
+                        if ok && enum_values.is_some() {
+                            let matched_enum = self
+                                .schema
+                                .node_exact_roots(nid)
+                                .iter()
+                                .any(|eid| surviving_exact.contains(eid));
+                            if !matched_enum {
+                                ok = false;
+                                if !in_any_of {
+                                    leaf_violations.push((
+                                        frame.pointer.clone(),
+                                        SchemaViolationCode::EnumMismatch,
+                                        "value not in enum".to_owned(),
+                                    ));
                                 }
                             }
                         }
@@ -2473,6 +2973,9 @@ impl SchemaStreamTracker {
                                 ok = false;
                             }
                         }
+                        if frame.failed && !in_any_of {
+                            ok = false;
+                        }
                     }
                     (ValueKind::Object, SchemaNode::Object { required, .. }) => {
                         for req_key in required {
@@ -2495,32 +2998,44 @@ impl SchemaStreamTracker {
                             ok = false;
                         }
                     }
-                    (_, SchemaNode::Const { value: cv, .. }) => {
-                        if let Some(ref actual_v) = val_for_checks {
-                            if !json_rfc6902_equals(actual_v, cv) {
-                                ok = false;
-                                if !in_any_of {
-                                    leaf_violations.push((
-                                        frame.pointer.clone(),
-                                        SchemaViolationCode::ConstMismatch,
-                                        "value does not match const".to_owned(),
-                                    ));
-                                }
+                    (_, SchemaNode::Const { .. }) => {
+                        let matched_const = self
+                            .schema
+                            .node_exact_roots(nid)
+                            .iter()
+                            .any(|eid| surviving_exact.contains(eid));
+                        if !matched_const {
+                            ok = false;
+                            if !in_any_of {
+                                leaf_violations.push((
+                                    frame.pointer.clone(),
+                                    SchemaViolationCode::ConstMismatch,
+                                    "value does not match const".to_owned(),
+                                ));
                             }
                         }
+                        if frame.failed && !in_any_of {
+                            ok = false;
+                        }
                     }
-                    (_, SchemaNode::Enum { values, .. }) => {
-                        if let Some(ref actual_v) = val_for_checks {
-                            if !values.iter().any(|ev| json_rfc6902_equals(actual_v, ev)) {
-                                ok = false;
-                                if !in_any_of {
-                                    leaf_violations.push((
-                                        frame.pointer.clone(),
-                                        SchemaViolationCode::EnumMismatch,
-                                        "value not in enum".to_owned(),
-                                    ));
-                                }
+                    (_, SchemaNode::Enum { .. }) => {
+                        let matched_enum = self
+                            .schema
+                            .node_exact_roots(nid)
+                            .iter()
+                            .any(|eid| surviving_exact.contains(eid));
+                        if !matched_enum {
+                            ok = false;
+                            if !in_any_of {
+                                leaf_violations.push((
+                                    frame.pointer.clone(),
+                                    SchemaViolationCode::EnumMismatch,
+                                    "value not in enum".to_owned(),
+                                ));
                             }
+                        }
+                        if frame.failed && !in_any_of {
+                            ok = false;
                         }
                     }
                     (_, SchemaNode::Any { .. }) => {}
@@ -2531,6 +3046,16 @@ impl SchemaStreamTracker {
                 if ok {
                     surviving.insert(nid);
                 }
+            }
+        }
+
+        if self.frames.is_empty() {
+            self.root_completed = true;
+            self.root_failed = frame.failed || surviving.is_empty();
+            if self.root_failed {
+                self.root_active_nodes.clear();
+            } else {
+                self.root_active_nodes = surviving.iter().copied().collect();
             }
         }
 
@@ -2572,7 +3097,7 @@ impl SchemaStreamTracker {
                 &frame.slot,
                 out,
             )?;
-            self.maybe_emit_required_fields_ready(parent_idx, out);
+            self.maybe_emit_required_fields_ready(parent_idx, out)?;
         }
 
         Ok(())
@@ -2818,19 +3343,19 @@ fn active_direct_child_key(parent_ptr: &str, active_ptr: &str) -> Option<String>
 }
 
 /// Iteratively clones `snapshot` under `max_doc_bytes` and injects schema `default`
-/// values ONLY for absent properties of unambiguously resolved `Object` nodes whose
-/// pointer is NOT in `in_flight.active_pointer`, NOT in `in_flight.partial_string_pointers`,
-/// and NOT already present in `snapshot`.
+/// values ONLY for absent properties of unambiguously resolved, non-failed `Object`
+/// nodes whose pointer is NOT actively streaming.
 ///
-/// Applies identical child-to-parent pruning on completed fields so pruned `anyOf`
-/// branches NEVER inject defaults.
+/// Driven directly from `in_flight`'s live post-pruning `live_frames` and failure
+/// state so defaults are NEVER injected into a pruned `anyOf` branch or a failed
+/// container (including mid-string failures).
 pub fn complete_provisional_with_schema(
     snapshot: &ProvisionalSnapshot,
     schema: &SchemaSpec,
     in_flight: &InFlightState,
     max_doc_bytes: usize,
 ) -> Result<CompletionReport, SchemaError> {
-    let completed_pointers: Vec<String> = in_flight.completed_pointers.iter().cloned().collect();
+    let completed_pointers: Vec<String> = in_flight.completed_pointers.clone();
     let ProvisionalRoot::Value(root_val) = &snapshot.root else {
         return Ok(CompletionReport {
             root: ProvisionalRoot::Pending,
@@ -2840,21 +3365,56 @@ pub fn complete_provisional_with_schema(
         });
     };
 
+    let has_live_tracker_state = !in_flight.live_frames.is_empty() || in_flight.root_completed;
+    let completed_lookup: Option<BTreeSet<&str>> = if has_live_tracker_state {
+        None
+    } else {
+        Some(completed_pointers.iter().map(String::as_str).collect())
+    };
+
     enum Step<'a> {
         Enter {
             val: &'a JsonValue,
             ptr: String,
             candidates: BTreeSet<NodeId>,
+            live_depth: Option<usize>,
+            ancestor_failed: bool,
         },
         FinishArray(usize),
         FinishObject(Vec<String>),
     }
 
-    let root_cands: BTreeSet<NodeId> = schema.expanded(schema.root_id()).iter().copied().collect();
+    let (root_cands, root_live_depth, root_failed) = if !in_flight.live_frames.is_empty() {
+        let lf = &in_flight.live_frames[0];
+        if lf.failed {
+            (BTreeSet::new(), Some(0), true)
+        } else {
+            (lf.active_nodes.iter().copied().collect(), Some(0), false)
+        }
+    } else if in_flight.root_completed {
+        if in_flight.root_failed {
+            (BTreeSet::new(), None, true)
+        } else {
+            (
+                in_flight.root_active_nodes.iter().copied().collect(),
+                None,
+                false,
+            )
+        }
+    } else {
+        (
+            schema.expanded(schema.root_id()).iter().copied().collect(),
+            None,
+            false,
+        )
+    };
+
     let mut stack: Vec<Step<'_>> = vec![Step::Enter {
         val: root_val,
         ptr: String::new(),
         candidates: root_cands,
+        live_depth: root_live_depth,
+        ancestor_failed: root_failed,
     }];
     let mut results: Vec<JsonValue> = Vec::new();
     let mut filled_defaults: BTreeSet<String> = BTreeSet::new();
@@ -2892,6 +3452,8 @@ pub fn complete_provisional_with_schema(
                 val,
                 ptr,
                 candidates,
+                live_depth,
+                ancestor_failed,
             } => match val {
                 JsonValue::Array(items) => {
                     let mut overhead = 2usize;
@@ -2900,39 +3462,57 @@ pub fn complete_provisional_with_schema(
                     }
                     add_bytes(&mut running_bytes, overhead)?;
 
-                    // Prune array candidates against completed items.
+                    let live_frame = live_depth.and_then(|d| in_flight.live_frames.get(d));
+                    let node_failed = ancestor_failed || live_frame.is_some_and(|lf| lf.failed);
+
                     let mut surviving: BTreeSet<NodeId> = BTreeSet::new();
-                    for &cid in &candidates {
-                        if matches!(
-                            schema.node(cid),
-                            SchemaNode::Array { .. } | SchemaNode::Any { .. }
-                        ) {
-                            let mut ok = true;
-                            if let SchemaNode::Array {
-                                items: item_schema,
-                                max_items,
-                                ..
-                            } = schema.node(cid)
-                            {
-                                if max_items.is_some_and(|m| items.len() > m) {
-                                    ok = false;
-                                } else if let Some(is_id) = item_schema {
-                                    for (idx, it) in items.iter().enumerate() {
-                                        let iptr = child_pointer_from_slot(
-                                            &ptr,
-                                            &ParentSlot::ArrayIndex(idx),
-                                        );
-                                        if in_flight.completed_pointers.contains(&iptr)
-                                            && !value_matches_schema_iter(it, *is_id, schema)
-                                        {
+                    if !node_failed {
+                        if let Some(lf) = live_frame {
+                            for &cid in &lf.active_nodes {
+                                surviving.insert(cid);
+                            }
+                        } else {
+                            for &cid in &candidates {
+                                if matches!(
+                                    schema.node(cid),
+                                    SchemaNode::Array { .. } | SchemaNode::Any { .. }
+                                ) {
+                                    let mut ok = true;
+                                    if let SchemaNode::Array {
+                                        items: item_schema,
+                                        max_items,
+                                        ..
+                                    } = schema.node(cid)
+                                    {
+                                        if max_items.is_some_and(|m| items.len() > m) {
                                             ok = false;
-                                            break;
+                                        } else if let Some(is_id) = item_schema {
+                                            for (idx, it) in items.iter().enumerate() {
+                                                let is_done = match &completed_lookup {
+                                                    None => true,
+                                                    Some(set) => {
+                                                        let iptr = child_pointer_from_slot(
+                                                            &ptr,
+                                                            &ParentSlot::ArrayIndex(idx),
+                                                        );
+                                                        set.contains(iptr.as_str())
+                                                    }
+                                                };
+                                                if is_done
+                                                    && !value_matches_schema_iter(
+                                                        it, *is_id, schema,
+                                                    )
+                                                {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
+                                    if ok {
+                                        surviving.insert(cid);
+                                    }
                                 }
-                            }
-                            if ok {
-                                surviving.insert(cid);
                             }
                         }
                     }
@@ -2950,69 +3530,158 @@ pub fn complete_provisional_with_schema(
                         }
                     }
 
+                    let next_live_idx = live_depth.and_then(|d| {
+                        let next_d = d + 1;
+                        if next_d < in_flight.live_frames.len() {
+                            Some(next_d)
+                        } else {
+                            None
+                        }
+                    });
+
                     stack.push(Step::FinishArray(items.len()));
                     for (idx, it) in items.iter().enumerate().rev() {
                         let iptr = child_pointer_from_slot(&ptr, &ParentSlot::ArrayIndex(idx));
+                        let child_live = next_live_idx.filter(|&nd| {
+                            matches!(
+                                in_flight.live_frames[nd].slot,
+                                ParentSlot::ArrayIndex(ci) if ci == idx
+                            )
+                        });
+                        let (c_cands, c_failed) = match child_live {
+                            Some(nd) => {
+                                let clf = &in_flight.live_frames[nd];
+                                if node_failed || clf.failed {
+                                    (BTreeSet::new(), true)
+                                } else {
+                                    (clf.active_nodes.iter().copied().collect(), false)
+                                }
+                            }
+                            None => (child_cands.clone(), node_failed),
+                        };
                         stack.push(Step::Enter {
                             val: it,
                             ptr: iptr,
-                            candidates: child_cands.clone(),
+                            candidates: c_cands,
+                            live_depth: child_live,
+                            ancestor_failed: c_failed,
                         });
                     }
                 }
                 JsonValue::Object(map) => {
-                    // Prune candidates against all present keys, active child key, and completed values.
                     let active_key_here = in_flight
                         .active_pointer
                         .as_deref()
                         .and_then(|ap| active_direct_child_key(&ptr, ap));
 
+                    let live_frame = live_depth.and_then(|d| in_flight.live_frames.get(d));
+                    let next_live_idx = live_depth.and_then(|d| {
+                        let next_d = d + 1;
+                        if next_d < in_flight.live_frames.len() {
+                            Some(next_d)
+                        } else {
+                            None
+                        }
+                    });
+                    let open_child_key: Option<&str> =
+                        next_live_idx.and_then(|nd| match &in_flight.live_frames[nd].slot {
+                            ParentSlot::ObjectKey(k) => Some(k.as_ref()),
+                            _ => None,
+                        });
+
+                    let node_failed = ancestor_failed || live_frame.is_some_and(|lf| lf.failed);
+
                     let mut surviving: BTreeSet<NodeId> = BTreeSet::new();
-                    for &cid in &candidates {
-                        match schema.node(cid) {
-                            SchemaNode::Any { .. } => {
-                                surviving.insert(cid);
-                            }
-                            SchemaNode::Object {
-                                properties,
-                                additional_properties,
-                                ..
-                            } => {
-                                let mut ok = true;
-                                if let Some(ref ak) = active_key_here {
-                                    if !*additional_properties && !properties.contains_key(ak) {
-                                        ok = false;
+                    if !node_failed {
+                        if let Some(lf) = live_frame {
+                            // Use the tracker's live post-pruning candidates directly, plus
+                            // lookahead pruning for an active key parsed right after `:` before
+                            // its value StreamEvent fires.
+                            for &cid in &lf.active_nodes {
+                                match schema.node(cid) {
+                                    SchemaNode::Any { .. } => {
+                                        surviving.insert(cid);
                                     }
-                                }
-                                if ok {
-                                    for (k, child_v) in map {
-                                        let cptr = child_pointer_from_slot(
-                                            &ptr,
-                                            &ParentSlot::ObjectKey(k.as_str().into()),
-                                        );
-                                        if let Some(&pid) = properties.get(k) {
-                                            if in_flight.completed_pointers.contains(&cptr)
-                                                && !value_matches_schema_iter(child_v, pid, schema)
+                                    SchemaNode::Object {
+                                        properties,
+                                        additional_properties,
+                                        ..
+                                    } => {
+                                        let mut ok = true;
+                                        if let Some(ref ak) = active_key_here {
+                                            if !*additional_properties
+                                                && !properties.contains_key(ak)
                                             {
                                                 ok = false;
-                                                break;
                                             }
-                                        } else if !*additional_properties {
-                                            ok = false;
-                                            break;
+                                        }
+                                        if ok {
+                                            surviving.insert(cid);
                                         }
                                     }
-                                }
-                                if ok {
-                                    surviving.insert(cid);
+                                    _ => {}
                                 }
                             }
-                            _ => {}
+                        } else {
+                            for &cid in &candidates {
+                                match schema.node(cid) {
+                                    SchemaNode::Any { .. } => {
+                                        surviving.insert(cid);
+                                    }
+                                    SchemaNode::Object {
+                                        properties,
+                                        additional_properties,
+                                        ..
+                                    } => {
+                                        let mut ok = true;
+                                        if let Some(ref ak) = active_key_here {
+                                            if !*additional_properties
+                                                && !properties.contains_key(ak)
+                                            {
+                                                ok = false;
+                                            }
+                                        }
+                                        if ok {
+                                            for (k, child_v) in map {
+                                                let is_done = match &completed_lookup {
+                                                    None => true,
+                                                    Some(set) => {
+                                                        let cptr = child_pointer_from_slot(
+                                                            &ptr,
+                                                            &ParentSlot::ObjectKey(
+                                                                k.as_str().into(),
+                                                            ),
+                                                        );
+                                                        set.contains(cptr.as_str())
+                                                    }
+                                                };
+                                                if let Some(&pid) = properties.get(k) {
+                                                    if is_done
+                                                        && !value_matches_schema_iter(
+                                                            child_v, pid, schema,
+                                                        )
+                                                    {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                } else if !*additional_properties {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if ok {
+                                            surviving.insert(cid);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
 
-                    // Determine unambiguously resolved single Object node (post-pruning).
-                    let resolved_obj: Option<NodeId> = if surviving.len() == 1 {
+                    // Determine unambiguously resolved single Object node (post-pruning, non-failed).
+                    let resolved_obj: Option<NodeId> = if !node_failed && surviving.len() == 1 {
                         let &only_id = surviving.iter().next().expect("len == 1");
                         if matches!(schema.node(only_id), SchemaNode::Object { .. }) {
                             Some(only_id)
@@ -3036,12 +3705,18 @@ pub fn complete_provisional_with_schema(
                                 if map.contains_key(prop_k) {
                                     continue;
                                 }
+                                if active_key_here.as_deref() == Some(prop_k.as_str())
+                                    || open_child_key == Some(prop_k.as_str())
+                                {
+                                    continue;
+                                }
                                 let cptr = child_pointer_from_slot(
                                     &ptr,
                                     &ParentSlot::ObjectKey(prop_k.as_str().into()),
                                 );
                                 if in_flight.active_pointer.as_deref() == Some(cptr.as_str())
-                                    || in_flight.partial_string_pointers.contains(&cptr)
+                                    || in_flight.partial_string_pointer.as_deref()
+                                        == Some(cptr.as_str())
                                 {
                                     continue;
                                 }
@@ -3055,8 +3730,17 @@ pub fn complete_provisional_with_schema(
                                     &ptr,
                                     &ParentSlot::ObjectKey(req_k.as_str().into()),
                                 );
-                                let is_complete = in_flight.completed_pointers.contains(&cptr)
-                                    || filled_defaults.contains(&cptr);
+                                let is_complete = if filled_defaults.contains(&cptr) {
+                                    true
+                                } else if has_live_tracker_state {
+                                    map.contains_key(req_k)
+                                        && open_child_key != Some(req_k.as_str())
+                                        && active_key_here.as_deref() != Some(req_k.as_str())
+                                } else {
+                                    completed_lookup
+                                        .as_ref()
+                                        .is_some_and(|set| set.contains(cptr.as_str()))
+                                };
                                 if !is_complete {
                                     missing_required.insert(cptr);
                                 }
@@ -3081,22 +3765,43 @@ pub fn complete_provisional_with_schema(
                         all_keys.push(k.to_owned());
                         let cptr = child_pointer_from_slot(&ptr, &ParentSlot::ObjectKey(k.into()));
                         if let Some(existing_v) = map.get(k) {
-                            let mut child_cands: BTreeSet<NodeId> = BTreeSet::new();
-                            for &cid in &surviving {
-                                let croot = match schema.node(cid) {
-                                    SchemaNode::Object { properties, .. } => {
-                                        properties.get(k).copied().unwrap_or(ANY_NODE_ID)
+                            let child_live = next_live_idx.filter(|&nd| {
+                                matches!(
+                                    &in_flight.live_frames[nd].slot,
+                                    ParentSlot::ObjectKey(ck) if ck.as_ref() == k
+                                )
+                            });
+                            let (child_cands, c_failed) = match child_live {
+                                Some(nd) => {
+                                    let clf = &in_flight.live_frames[nd];
+                                    if node_failed || clf.failed {
+                                        (BTreeSet::new(), true)
+                                    } else {
+                                        (clf.active_nodes.iter().copied().collect(), false)
                                     }
-                                    _ => ANY_NODE_ID,
-                                };
-                                for &eid in schema.expanded(croot) {
-                                    child_cands.insert(eid);
                                 }
-                            }
+                                None => {
+                                    let mut cc: BTreeSet<NodeId> = BTreeSet::new();
+                                    for &cid in &surviving {
+                                        let croot = match schema.node(cid) {
+                                            SchemaNode::Object { properties, .. } => {
+                                                properties.get(k).copied().unwrap_or(ANY_NODE_ID)
+                                            }
+                                            _ => ANY_NODE_ID,
+                                        };
+                                        for &eid in schema.expanded(croot) {
+                                            cc.insert(eid);
+                                        }
+                                    }
+                                    (cc, node_failed)
+                                }
+                            };
                             child_steps.push(Step::Enter {
                                 val: existing_v,
                                 ptr: cptr,
                                 candidates: child_cands,
+                                live_depth: child_live,
+                                ancestor_failed: c_failed,
                             });
                         } else if let Some(&def_v) = injected.get(k) {
                             // Default value is injected verbatim (no further schema default rewrite).
@@ -3104,6 +3809,8 @@ pub fn complete_provisional_with_schema(
                                 val: def_v,
                                 ptr: cptr,
                                 candidates: BTreeSet::new(),
+                                live_depth: None,
+                                ancestor_failed: false,
                             });
                         }
                     }
@@ -3196,10 +3903,7 @@ impl SchemaToolCallPatcher {
             number_mode: NumberMode::RawLexeme,
             retain_document_tree: true,
             allow_utf8_bom: false,
-            limits: ParserLimits {
-                max_emitted_bytes: u64::MAX,
-                ..ParserLimits::default()
-            },
+            limits: ParserLimits::default(),
             ..ParserConfig::default()
         };
         Self::new(schema, parser_cfg, SchemaTrackerConfig::default())

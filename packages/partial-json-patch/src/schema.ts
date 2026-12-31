@@ -27,6 +27,7 @@ import {
   jsonRfc6902Equals,
   type CanonicalDecimal,
 } from "./rfc_patch.js";
+import { FastStringSet, createRandomHashKey4, type HashKey4 } from "./stack.js";
 import {
   RawNumber,
   canonicalUtf8ByteLength,
@@ -156,6 +157,7 @@ export type SchemaErrorCode =
   | "AnyOfBranchLimitExceeded"
   | "DuplicateKeysMustBeRejected"
   | "MaxDocBytesExceeded"
+  | "MaxEmittedEventBytesExceeded"
   | "AlreadyFailed"
   | SchemaViolationCode;
 
@@ -182,6 +184,7 @@ export class SchemaError extends Error {
       this.code === "SchemaNodeLimitExceeded" ||
       this.code === "AnyOfBranchLimitExceeded" ||
       this.code === "MaxDocBytesExceeded" ||
+      this.code === "MaxEmittedEventBytesExceeded" ||
       this.code === "RetainedValueBudgetExceeded"
     );
   }
@@ -304,22 +307,95 @@ function expectedTypeName(node: SchemaNode): string {
   }
 }
 
+type ExactId = number;
+
+type ExactNode =
+  | { readonly kind: "null" }
+  | { readonly kind: "boolean"; readonly value: boolean }
+  | { readonly kind: "number"; readonly value: number | RawNumber }
+  | { readonly kind: "string"; readonly value: string }
+  | { readonly kind: "array"; readonly items: readonly ExactId[] }
+  | { readonly kind: "object"; readonly entries: ReadonlyMap<string, ExactId> };
+
+function internExactValueIter(root: JsonValue, pool: ExactNode[]): ExactId {
+  type Step =
+    | { readonly kind: "enter"; readonly val: JsonValue }
+    | { readonly kind: "finish-array"; readonly len: number }
+    | { readonly kind: "finish-object"; readonly keys: string[] };
+
+  const stack: Step[] = [{ kind: "enter", val: root }];
+  const built: ExactId[] = [];
+
+  while (stack.length > 0) {
+    const step = stack.pop()!;
+    if (step.kind === "enter") {
+      const v = step.val;
+      if (v === null) {
+        built.push(pool.length);
+        pool.push({ kind: "null" });
+      } else if (typeof v === "boolean") {
+        built.push(pool.length);
+        pool.push({ kind: "boolean", value: v });
+      } else if (typeof v === "number" || isRawNumber(v)) {
+        built.push(pool.length);
+        pool.push({ kind: "number", value: v as number | RawNumber });
+      } else if (typeof v === "string") {
+        built.push(pool.length);
+        pool.push({ kind: "string", value: v });
+      } else if (Array.isArray(v)) {
+        stack.push({ kind: "finish-array", len: v.length });
+        for (let i = v.length - 1; i >= 0; i -= 1) {
+          stack.push({ kind: "enter", val: v[i]! });
+        }
+      } else if (isPlainJsonObject(v)) {
+        const keys = sortedOwnDataKeys(v);
+        stack.push({ kind: "finish-object", keys });
+        for (let i = keys.length - 1; i >= 0; i -= 1) {
+          stack.push({ kind: "enter", val: v[keys[i]!]! });
+        }
+      }
+    } else if (step.kind === "finish-array") {
+      const start = built.length - step.len;
+      const items = built.splice(start, step.len);
+      built.push(pool.length);
+      pool.push({ kind: "array", items });
+    } else {
+      const start = built.length - step.keys.length;
+      const childIds = built.splice(start, step.keys.length);
+      const entries = new Map<string, ExactId>();
+      for (let i = 0; i < step.keys.length; i += 1) {
+        entries.set(step.keys[i]!, childIds[i]!);
+      }
+      built.push(pool.length);
+      pool.push({ kind: "object", entries });
+    }
+  }
+
+  return built.pop()!;
+}
+
 export class SchemaSpec {
   private readonly nodes: SchemaNode[];
   private readonly root: NodeId;
   private readonly expandedTable: NodeId[][];
   private readonly maxNodes: number;
+  private readonly exactNodes: ExactNode[];
+  private readonly nodeExactRootsTable: ExactId[][];
 
   private constructor(
     nodes: SchemaNode[],
     root: NodeId,
     expandedTable: NodeId[][],
     maxNodes: number,
+    exactNodes: ExactNode[],
+    nodeExactRootsTable: ExactId[][],
   ) {
     this.nodes = nodes;
     this.root = root;
     this.expandedTable = expandedTable;
     this.maxNodes = maxNodes;
+    this.exactNodes = exactNodes;
+    this.nodeExactRootsTable = nodeExactRootsTable;
   }
 
   /**
@@ -773,7 +849,30 @@ export class SchemaSpec {
       expandedTable.push(deduped);
     }
 
-    return new SchemaSpec(nodes, root, expandedTable, maxNodes);
+    const exactNodes: ExactNode[] = [];
+    const nodeExactRootsTable: ExactId[][] = [];
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i]!;
+      if (n.kind === "const") {
+        nodeExactRootsTable.push([internExactValueIter(n.value, exactNodes)]);
+      } else if (n.kind === "enum") {
+        const ids: ExactId[] = [];
+        for (let j = 0; j < n.values.length; j += 1) {
+          ids.push(internExactValueIter(n.values[j]!, exactNodes));
+        }
+        nodeExactRootsTable.push(ids);
+      } else if (n.kind === "string" && n.enumValues !== undefined) {
+        const ids: ExactId[] = [];
+        for (let j = 0; j < n.enumValues.length; j += 1) {
+          ids.push(internExactValueIter(n.enumValues[j]!, exactNodes));
+        }
+        nodeExactRootsTable.push(ids);
+      } else {
+        nodeExactRootsTable.push([]);
+      }
+    }
+
+    return new SchemaSpec(nodes, root, expandedTable, maxNodes, exactNodes, nodeExactRootsTable);
   }
 
   get rootId(): NodeId {
@@ -799,6 +898,16 @@ export class SchemaSpec {
   isAnyOf(id: NodeId): boolean {
     return this.nodes[id]!.kind === "any-of";
   }
+
+  /** @internal */
+  exactNode(id: ExactId): ExactNode {
+    return this.exactNodes[id]!;
+  }
+
+  /** @internal */
+  nodeExactRoots(id: NodeId): readonly ExactId[] {
+    return this.nodeExactRootsTable[id]!;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +917,10 @@ export class SchemaSpec {
 export type SchemaValidationMode = "strict-fail-closed" | "diagnostic-collect";
 export type RetainedValueOverflowPolicy = "omit-value" | "fail-closed";
 
+export const DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES = 268_435_456;
+export const DEFAULT_MAX_COMPLETED_POINTERS = 1_024;
+export const DEFAULT_MAX_COMPLETED_POINTER_BYTES = 65_536;
+
 export interface SchemaTrackerConfig {
   validationMode?: SchemaValidationMode | undefined;
   retainCompletedValues?: boolean | undefined;
@@ -815,6 +928,12 @@ export interface SchemaTrackerConfig {
   maxTotalRetainedValueBytes?: number | undefined;
   maxInFlightValueBytes?: number | undefined;
   retainedValueOverflow?: RetainedValueOverflowPolicy | undefined;
+  /** Cumulative canonical JSON wire-byte cap across all emitted schema events (default 256 MiB). */
+  maxEmittedEventBytes?: number | undefined;
+  /** Maximum completed JSON Pointers retained in `InFlightState` (default 1,024). */
+  maxCompletedPointers?: number | undefined;
+  /** Maximum cumulative UTF-8 bytes of completed pointers retained in `InFlightState` (default 64 KiB). */
+  maxCompletedPointerBytes?: number | undefined;
 }
 
 interface ResolvedSchemaTrackerConfig {
@@ -824,6 +943,9 @@ interface ResolvedSchemaTrackerConfig {
   readonly maxTotalRetainedValueBytes: number;
   readonly maxInFlightValueBytes: number;
   readonly retainedValueOverflow: RetainedValueOverflowPolicy;
+  readonly maxEmittedEventBytes: number;
+  readonly maxCompletedPointers: number;
+  readonly maxCompletedPointerBytes: number;
 }
 
 export const DEFAULT_SCHEMA_TRACKER_CONFIG: Readonly<ResolvedSchemaTrackerConfig> = Object.freeze({
@@ -833,6 +955,9 @@ export const DEFAULT_SCHEMA_TRACKER_CONFIG: Readonly<ResolvedSchemaTrackerConfig
   maxTotalRetainedValueBytes: 16_777_216,
   maxInFlightValueBytes: 16_777_216,
   retainedValueOverflow: "omit-value",
+  maxEmittedEventBytes: DEFAULT_MAX_EMITTED_SCHEMA_EVENT_BYTES,
+  maxCompletedPointers: DEFAULT_MAX_COMPLETED_POINTERS,
+  maxCompletedPointerBytes: DEFAULT_MAX_COMPLETED_POINTER_BYTES,
 });
 
 function resolveTrackerConfig(cfg?: SchemaTrackerConfig): ResolvedSchemaTrackerConfig {
@@ -848,6 +973,12 @@ function resolveTrackerConfig(cfg?: SchemaTrackerConfig): ResolvedSchemaTrackerC
       cfg?.maxInFlightValueBytes ?? DEFAULT_SCHEMA_TRACKER_CONFIG.maxInFlightValueBytes,
     retainedValueOverflow:
       cfg?.retainedValueOverflow ?? DEFAULT_SCHEMA_TRACKER_CONFIG.retainedValueOverflow,
+    maxEmittedEventBytes:
+      cfg?.maxEmittedEventBytes ?? DEFAULT_SCHEMA_TRACKER_CONFIG.maxEmittedEventBytes,
+    maxCompletedPointers:
+      cfg?.maxCompletedPointers ?? DEFAULT_SCHEMA_TRACKER_CONFIG.maxCompletedPointers,
+    maxCompletedPointerBytes:
+      cfg?.maxCompletedPointerBytes ?? DEFAULT_SCHEMA_TRACKER_CONFIG.maxCompletedPointerBytes,
   };
 }
 
@@ -892,10 +1023,23 @@ export function serializeSchemaEvent(ev: SchemaEvent): string {
   }
 }
 
+export interface LiveFrameState {
+  readonly slot: ParentSlot;
+  readonly kind: ValueKind;
+  readonly activeNodes: readonly NodeId[];
+  readonly failed: boolean;
+}
+
 export interface InFlightState {
   readonly activePointer: string | null;
-  readonly partialStringPointers: Set<string>;
-  readonly completedPointers: Set<string>;
+  readonly partialStringPointer: string | null;
+  readonly completedPointers: readonly string[];
+  readonly completedCount: number;
+  readonly completedPointersTruncated: boolean;
+  readonly liveFrames: readonly LiveFrameState[];
+  readonly rootCompleted: boolean;
+  readonly rootFailed: boolean;
+  readonly rootActiveNodes: readonly NodeId[];
 }
 
 export interface CompletionReport {
@@ -925,9 +1069,107 @@ type ValueBuilder =
   | { kind: "array"; items: JsonValue[]; trackedBytes: number }
   | { kind: "object"; obj: JsonObject; keyCount: number; trackedBytes: number };
 
+class StringExactMatcher {
+  private buf = "";
+  private exceeded = false;
+
+  constructor(private readonly maxLen: number) {}
+
+  pushStr(delta: string): void {
+    if (this.exceeded || delta.length === 0) return;
+    if (this.buf.length + delta.length <= this.maxLen) {
+      this.buf += delta;
+    } else {
+      this.exceeded = true;
+      this.buf = "";
+    }
+  }
+
+  matches(target: string): boolean {
+    return !this.exceeded && this.buf === target;
+  }
+}
+
+function exactNodeAcceptsKind(node: ExactNode, kind: ValueKind): boolean {
+  return (
+    (kind === "string" && node.kind === "string") ||
+    (kind === "array" && node.kind === "array") ||
+    (kind === "object" && node.kind === "object")
+  );
+}
+
+function exactNodeMatchesScalar(node: ExactNode, val: JsonValue): boolean {
+  if (node.kind === "null") return val === null;
+  if (node.kind === "boolean") return typeof val === "boolean" && node.value === val;
+  if (node.kind === "number") {
+    return (typeof val === "number" || isRawNumber(val)) && jsonRfc6902Equals(node.value, val);
+  }
+  return false;
+}
+
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; ) {
+    const cp = str.codePointAt(i)!;
+    if (cp <= 0x7f) bytes += 1;
+    else if (cp <= 0x7ff) bytes += 2;
+    else if (cp <= 0xffff) bytes += 3;
+    else bytes += 4;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return bytes;
+}
+
+function slotEscapedPointerUtf8Len(slot: ParentSlot): number {
+  switch (slot.kind) {
+    case "root":
+      return 0;
+    case "index": {
+      const idx = slot.index;
+      if (idx < 10) return 2;
+      if (idx < 100) return 3;
+      if (idx < 1000) return 4;
+      return 1 + String(idx).length;
+    }
+    case "key": {
+      const k = slot.key;
+      let len = 1; // leading '/'
+      for (let i = 0; i < k.length; ) {
+        const cp = k.codePointAt(i)!;
+        if (
+          cp === 0x7e ||
+          cp === 0x2f ||
+          cp === 0x22 ||
+          cp === 0x5c ||
+          cp === 0x08 ||
+          cp === 0x0c ||
+          cp === 0x0a ||
+          cp === 0x0d ||
+          cp === 0x09
+        ) {
+          len += 2;
+        } else if (cp <= 0x1f) {
+          len += 6;
+        } else if (cp <= 0x7f) {
+          len += 1;
+        } else if (cp <= 0x7ff) {
+          len += 2;
+        } else if (cp <= 0xffff) {
+          len += 3;
+        } else {
+          len += 4;
+        }
+        i += cp > 0xffff ? 2 : 1;
+      }
+      return len;
+    }
+  }
+}
+
 interface TrackerFrame {
   readonly id: number;
   readonly pointer: string;
+  readonly pointerEscapedLen: number;
   readonly slot: ParentSlot;
   readonly kind: ValueKind;
   activeNodes: Set<NodeId>;
@@ -935,14 +1177,17 @@ interface TrackerFrame {
   readonly parentChildMap: Map<NodeId, NodeId>;
   failed: boolean;
   anyOfEmitted: boolean;
-  readonly seenKeys: Set<string>;
+  readonly seenKeys: FastStringSet;
+  duplicateKeySeen: boolean;
   readonly completedRequired: Set<string>;
   requiredReadyEmitted: boolean;
   itemCount: number;
   arrayTooLongEmitted: boolean;
   charLen: number;
   stringTooLongEmitted: boolean;
-  validationString: string | null;
+  exactActive: Set<ExactId>;
+  readonly parentExactMap: Map<ExactId, ExactId>;
+  readonly exactStringMatcher: StringExactMatcher | null;
   builder: ValueBuilder | null;
 }
 
@@ -1080,11 +1325,18 @@ interface ChildEntry {
 export class SchemaStreamTracker {
   private readonly spec: SchemaSpec;
   private readonly cfg: ResolvedSchemaTrackerConfig;
+  private readonly hashKey: HashKey4 = createRandomHashKey4();
   private readonly frames: TrackerFrame[] = [];
   private inFlightBytesVal = 0;
   private totalRetainedBytesVal = 0;
-  private readonly partialStringPointers = new Set<string>();
-  private readonly completedPointers = new Set<string>();
+  private emittedEventBytesVal = 0;
+  private readonly completedPointersList: string[] = [];
+  private completedPointersBytes = 0;
+  private completedCountVal = 0;
+  private completedPointersTruncated = false;
+  private rootCompleted = false;
+  private rootFailed = false;
+  private rootActiveNodes: NodeId[] = [];
   private fused = false;
 
   constructor(schema: SchemaSpec, cfg?: SchemaTrackerConfig) {
@@ -1104,11 +1356,41 @@ export class SchemaStreamTracker {
     return this.inFlightBytesVal;
   }
 
+  get emittedEventBytes(): number {
+    return this.emittedEventBytesVal;
+  }
+
+  get completedCount(): number {
+    return this.completedCountVal;
+  }
+
   inFlightState(activePointer: string | null): InFlightState {
+    const top = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
+    const partialStringPointer = top !== undefined && top.kind === "string" ? top.pointer : null;
+    const sorted = this.completedPointersList.slice().sort(compareUnicodeCodePoints);
+    const deduped: string[] = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      const s = sorted[i]!;
+      if (deduped.length === 0 || deduped[deduped.length - 1] !== s) {
+        deduped.push(s);
+      }
+    }
+    const liveFrames: LiveFrameState[] = this.frames.map((f) => ({
+      slot: f.slot,
+      kind: f.kind,
+      activeNodes: Array.from(f.activeNodes),
+      failed: f.failed,
+    }));
     return {
       activePointer,
-      partialStringPointers: new Set(this.partialStringPointers),
-      completedPointers: new Set(this.completedPointers),
+      partialStringPointer,
+      completedPointers: deduped,
+      completedCount: this.completedCountVal,
+      completedPointersTruncated: this.completedPointersTruncated,
+      liveFrames,
+      rootCompleted: this.rootCompleted,
+      rootFailed: this.rootFailed,
+      rootActiveNodes: this.rootActiveNodes.slice(),
     };
   }
 
@@ -1126,9 +1408,41 @@ export class SchemaStreamTracker {
     this.frames.length = 0;
     this.inFlightBytesVal = 0;
     this.totalRetainedBytesVal = 0;
-    this.partialStringPointers.clear();
-    this.completedPointers.clear();
+    this.emittedEventBytesVal = 0;
+    this.completedPointersList.length = 0;
+    this.completedPointersBytes = 0;
+    this.completedCountVal = 0;
+    this.completedPointersTruncated = false;
+    this.rootCompleted = false;
+    this.rootFailed = false;
+    this.rootActiveNodes = [];
     this.fused = false;
+  }
+
+  private chargeEventBytes(delta: number): void {
+    const next = this.emittedEventBytesVal + delta;
+    if (next > this.cfg.maxEmittedEventBytes || !Number.isSafeInteger(next)) {
+      this.fused = true;
+      throw new SchemaError("MaxEmittedEventBytesExceeded", "max_emitted_event_bytes exceeded");
+    }
+    this.emittedEventBytesVal = next;
+  }
+
+  private recordCompletedPointer(pointer: string): void {
+    this.completedCountVal += 1;
+    if (this.completedPointersTruncated) {
+      return;
+    }
+    const ptrBytes = utf8ByteLength(pointer);
+    if (
+      this.completedPointersList.length >= this.cfg.maxCompletedPointers ||
+      this.completedPointersBytes + ptrBytes > this.cfg.maxCompletedPointerBytes
+    ) {
+      this.completedPointersTruncated = true;
+      return;
+    }
+    this.completedPointersBytes += ptrBytes;
+    this.completedPointersList.push(pointer);
   }
 
   private outermostAnyOfIdx(): number {
@@ -1151,6 +1465,9 @@ export class SchemaStreamTracker {
     detail: string,
     out: SchemaEvent[],
   ): void {
+    const wireBytes =
+      55 + jsonEscapedContentUtf8Len(pointer) + code.length + jsonEscapedContentUtf8Len(detail);
+    this.chargeEventBytes(wireBytes);
     out.push({ kind: "violation", pointer, code, detail });
     if (this.cfg.validationMode === "strict-fail-closed") {
       this.fused = true;
@@ -1211,7 +1528,14 @@ export class SchemaStreamTracker {
       }
 
       if (isFirstStep && currSurviving.size > 0 && childSlot.kind === "key") {
-        parent.completedRequired.add(childSlot.key);
+        // Only track keys that are actually required by at least one active object candidate.
+        for (const p of nextParentActive) {
+          const pn = this.spec.node(p);
+          if (pn.kind === "object" && pn.required.has(childSlot.key)) {
+            parent.completedRequired.add(childSlot.key);
+            break;
+          }
+        }
       }
 
       if (nextParentActive.size === 0) {
@@ -1267,8 +1591,14 @@ export class SchemaStreamTracker {
         return;
       }
     }
-    frame.requiredReadyEmitted = true;
     const satisfied = Array.from(node.required).sort(compareUnicodeCodePoints);
+    let satBytes = 0;
+    for (let i = 0; i < satisfied.length; i += 1) {
+      if (i > 0) satBytes += 1;
+      satBytes += 2 + jsonEscapedContentUtf8Len(satisfied[i]!);
+    }
+    this.chargeEventBytes(60 + frame.pointerEscapedLen + satBytes);
+    frame.requiredReadyEmitted = true;
     out.push({
       kind: "required_fields_ready",
       pointer: frame.pointer,
@@ -1286,7 +1616,7 @@ export class SchemaStreamTracker {
     }
   }
 
-  private enterChildFromParent(slot: ParentSlot, childPtr: string, out: SchemaEvent[]): ChildEntry {
+  private enterChildFromParent(slot: ParentSlot, out: SchemaEvent[]): ChildEntry {
     if (this.frames.length === 0) {
       const rootId = this.spec.rootId;
       const active = new Set<NodeId>(this.spec.expanded(rootId));
@@ -1304,11 +1634,11 @@ export class SchemaStreamTracker {
     const enclosingAnyOf = this.hasAnyOfAtOrAbove(parentIdx);
 
     if (slot.kind === "key") {
-      if (parent.seenKeys.has(slot.key)) {
+      if (!parent.seenKeys.add(slot.key)) {
         parent.failed = true;
+        parent.duplicateKeySeen = true;
+        const childPtr = childPointerFromSlot(parent.pointer, slot);
         this.emitViolation(childPtr, "DuplicateKey", "duplicate object key", out);
-      } else {
-        parent.seenKeys.add(slot.key);
       }
     } else if (slot.kind === "index") {
       parent.itemCount += 1;
@@ -1388,6 +1718,7 @@ export class SchemaStreamTracker {
 
       parent.failed = true;
       if (unknownPropHit) {
+        const childPtr = childPointerFromSlot(parent.pointer, slot);
         this.emitViolation(childPtr, "UnknownProperty", "additional property not allowed", out);
       } else if (arrayTooLongHit !== null && !parent.arrayTooLongEmitted) {
         parent.arrayTooLongEmitted = true;
@@ -1491,16 +1822,18 @@ export class SchemaStreamTracker {
     kind: ValueKind,
     out: SchemaEvent[],
   ): void {
-    const parentPtr = this.frames.length > 0 ? this.frames[this.frames.length - 1]!.pointer : "";
+    const parentFrame = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
+    const parentEscLen = parentFrame !== undefined ? parentFrame.pointerEscapedLen : 0;
+    const pointerEscapedLen = parentEscLen + slotEscapedPointerUtf8Len(slot);
+    this.chargeEventBytes(53 + pointerEscapedLen + kind.length);
+
+    const parentPtr = parentFrame !== undefined ? parentFrame.pointer : "";
     const pointer = childPointerFromSlot(parentPtr, slot);
 
     out.push({ kind: "field_started", pointer, valueKind: kind });
-    if (kind === "string") {
-      this.partialStringPointers.add(pointer);
-    }
 
     const { active: initialActive, fromAnyOf, parentChildMap, parentAlreadyFailed } =
-      this.enterChildFromParent(slot, pointer, out);
+      this.enterChildFromParent(slot, out);
 
     const surviving = new Set<NodeId>();
     for (const nid of initialActive) {
@@ -1565,19 +1898,49 @@ export class SchemaStreamTracker {
       );
     }
 
-    let needValString = false;
-    if (kind === "string") {
-      for (const nid of surviving) {
-        const n = this.spec.node(nid);
-        if (
-          n.kind === "const" ||
-          n.kind === "enum" ||
-          (n.kind === "string" && n.enumValues !== undefined)
-        ) {
-          needValString = true;
-          break;
+    // Advance retention-independent incremental `const`/`enum` exact-value state.
+    const exactActive = new Set<ExactId>();
+    const parentExactMap = new Map<ExactId, ExactId>();
+    if (this.frames.length > 0) {
+      const parent = this.frames[this.frames.length - 1]!;
+      if (parent.exactActive.size > 0) {
+        const nextParentExact = new Set<ExactId>();
+        for (const peid of parent.exactActive) {
+          const pex = this.spec.exactNode(peid);
+          let ceid: ExactId | undefined;
+          if (slot.kind === "key" && pex.kind === "object") {
+            ceid = pex.entries.get(slot.key);
+          } else if (slot.kind === "index" && pex.kind === "array") {
+            ceid = pex.items[slot.index];
+          }
+          if (ceid !== undefined && exactNodeAcceptsKind(this.spec.exactNode(ceid), kind)) {
+            nextParentExact.add(peid);
+            parentExactMap.set(peid, ceid);
+            exactActive.add(ceid);
+          }
+        }
+        parent.exactActive = nextParentExact;
+      }
+    }
+    for (const nid of surviving) {
+      const roots = this.spec.nodeExactRoots(nid);
+      for (let i = 0; i < roots.length; i += 1) {
+        const eid = roots[i]!;
+        if (exactNodeAcceptsKind(this.spec.exactNode(eid), kind)) {
+          exactActive.add(eid);
         }
       }
+    }
+    let exactStringMatcher: StringExactMatcher | null = null;
+    if (kind === "string" && exactActive.size > 0) {
+      let maxLen = 0;
+      for (const eid of exactActive) {
+        const ex = this.spec.exactNode(eid);
+        if (ex.kind === "string" && ex.value.length > maxLen) {
+          maxLen = ex.value.length;
+        }
+      }
+      exactStringMatcher = new StringExactMatcher(maxLen);
     }
 
     let builder: ValueBuilder | null = null;
@@ -1612,6 +1975,7 @@ export class SchemaStreamTracker {
     this.frames.push({
       id,
       pointer,
+      pointerEscapedLen,
       slot,
       kind,
       activeNodes: surviving,
@@ -1619,14 +1983,17 @@ export class SchemaStreamTracker {
       parentChildMap,
       failed,
       anyOfEmitted,
-      seenKeys: new Set(),
+      seenKeys: new FastStringSet(this.hashKey),
+      duplicateKeySeen: false,
       completedRequired: new Set(),
       requiredReadyEmitted: false,
       itemCount: 0,
       arrayTooLongEmitted: false,
       charLen: 0,
       stringTooLongEmitted: false,
-      validationString: needValString && builder === null ? "" : null,
+      exactActive,
+      parentExactMap,
+      exactStringMatcher,
       builder,
     });
   }
@@ -1635,9 +2002,15 @@ export class SchemaStreamTracker {
     if (this.frames.length === 0) return;
     const frameIdx = this.frames.length - 1;
     const frame = this.frames[frameIdx]!;
-    out.push({ kind: "field_string_delta", pointer: frame.pointer, delta });
 
     const deltaEsc = jsonEscapedContentUtf8Len(delta);
+    this.chargeEventBytes(53 + frame.pointerEscapedLen + deltaEsc);
+    out.push({ kind: "field_string_delta", pointer: frame.pointer, delta });
+
+    if (frame.exactStringMatcher !== null) {
+      frame.exactStringMatcher.pushStr(delta);
+    }
+
     if (frame.builder !== null && frame.builder.kind === "string") {
       if (
         frame.builder.trackedBytes + deltaEsc <= this.cfg.maxTrackedValueBytes &&
@@ -1656,11 +2029,6 @@ export class SchemaStreamTracker {
             out,
           );
         }
-      }
-    }
-    if (frame.validationString !== null) {
-      if (frame.validationString.length + delta.length <= this.cfg.maxInFlightValueBytes) {
-        frame.validationString += delta;
       }
     }
 
@@ -1729,13 +2097,45 @@ export class SchemaStreamTracker {
   }
 
   private handleScalarComplete(slot: ParentSlot, value: JsonValue, out: SchemaEvent[]): void {
+    const parentFrame = this.frames.length > 0 ? this.frames[this.frames.length - 1]! : undefined;
+    const parentEscLen = parentFrame !== undefined ? parentFrame.pointerEscapedLen : 0;
+    const ptrEscLen = parentEscLen + slotEscapedPointerUtf8Len(slot);
+
+    const { active: initialActive, fromAnyOf, parentChildMap, parentAlreadyFailed } =
+      this.enterChildFromParent(slot, out);
+
+    // Update parent's retention-independent exact-value candidates.
+    if (this.frames.length > 0) {
+      const parent = this.frames[this.frames.length - 1]!;
+      if (parent.exactActive.size > 0) {
+        const nextParentExact = new Set<ExactId>();
+        for (const peid of parent.exactActive) {
+          const pex = this.spec.exactNode(peid);
+          let ceid: ExactId | undefined;
+          if (slot.kind === "key" && pex.kind === "object") {
+            ceid = pex.entries.get(slot.key);
+          } else if (slot.kind === "index" && pex.kind === "array") {
+            ceid = pex.items[slot.index];
+          }
+          if (ceid !== undefined && exactNodeMatchesScalar(this.spec.exactNode(ceid), value)) {
+            nextParentExact.add(peid);
+          }
+        }
+        parent.exactActive = nextParentExact;
+      }
+    }
+
+    const valBytes = canonicalUtf8ByteLength(value);
+    const willRetainEmitted =
+      this.cfg.retainCompletedValues &&
+      valBytes <= this.cfg.maxTrackedValueBytes &&
+      this.totalRetainedBytesVal + valBytes <= this.cfg.maxTotalRetainedValueBytes;
+    const completedWire = willRetainEmitted ? 48 + ptrEscLen + valBytes : 60 + ptrEscLen;
+    this.chargeEventBytes(completedWire);
+
     const parentPtr = this.frames.length > 0 ? this.frames[this.frames.length - 1]!.pointer : "";
     const pointer = childPointerFromSlot(parentPtr, slot);
 
-    const { active: initialActive, fromAnyOf, parentChildMap, parentAlreadyFailed } =
-      this.enterChildFromParent(slot, pointer, out);
-
-    const valBytes = canonicalUtf8ByteLength(value);
     if (this.frames.length > 0) {
       this.attachCompletedToParent(
         this.frames.length - 1,
@@ -1753,9 +2153,14 @@ export class SchemaStreamTracker {
       value: emitted.value,
       hasValue: emitted.hasValue,
     });
-    this.completedPointers.add(pointer);
+    this.recordCompletedPointer(pointer);
 
     if (parentAlreadyFailed || initialActive.size === 0) {
+      if (this.frames.length === 0) {
+        this.rootCompleted = true;
+        this.rootFailed = parentAlreadyFailed;
+        this.rootActiveNodes = [];
+      }
       return;
     }
 
@@ -1768,6 +2173,12 @@ export class SchemaStreamTracker {
       } else if (firstErr === null) {
         firstErr = err;
       }
+    }
+
+    if (this.frames.length === 0) {
+      this.rootCompleted = true;
+      this.rootFailed = surviving.size === 0;
+      this.rootActiveNodes = Array.from(surviving);
     }
 
     const hasOuterAnyOf =
@@ -1804,10 +2215,6 @@ export class SchemaStreamTracker {
     const frame = this.frames.pop();
     if (frame === undefined) return;
 
-    if (frame.kind === "string") {
-      this.partialStringPointers.delete(frame.pointer);
-    }
-
     let builtVal: { val: JsonValue; bytes: number } | null = null;
     if (frame.builder !== null) {
       const bytes = frame.builder.trackedBytes;
@@ -1820,9 +2227,6 @@ export class SchemaStreamTracker {
         builtVal = { val: frame.builder.obj, bytes };
       }
     }
-
-    const valForChecks: JsonValue | null =
-      builtVal !== null ? builtVal.val : frame.validationString;
 
     if (this.frames.length > 0) {
       const parentIdx = this.frames.length - 1;
@@ -1845,13 +2249,56 @@ export class SchemaStreamTracker {
         ? this.emitCompletedValue(builtVal.val, builtVal.bytes, frame.pointer, out)
         : { hasValue: false, value: undefined };
 
+    const completedWire = emitted.hasValue
+      ? 48 + frame.pointerEscapedLen + canonicalUtf8ByteLength(emitted.value!)
+      : 60 + frame.pointerEscapedLen;
+    this.chargeEventBytes(completedWire);
+
     out.push({
       kind: "field_completed",
       pointer: frame.pointer,
       value: emitted.value,
       hasValue: emitted.hasValue,
     });
-    this.completedPointers.add(frame.pointer);
+    this.recordCompletedPointer(frame.pointer);
+
+    // Finalize retention-independent exact-value matches and propagate to parent.
+    const survivingExact = new Set<ExactId>();
+    for (const eid of frame.exactActive) {
+      const ex = this.spec.exactNode(eid);
+      let matched = false;
+      if (frame.kind === "string" && ex.kind === "string") {
+        matched = frame.exactStringMatcher !== null && frame.exactStringMatcher.matches(ex.value);
+      } else if (frame.kind === "array" && ex.kind === "array") {
+        matched = frame.itemCount === ex.items.length;
+      } else if (frame.kind === "object" && ex.kind === "object") {
+        if (!frame.duplicateKeySeen && frame.seenKeys.size === ex.entries.size) {
+          matched = true;
+          for (const k of ex.entries.keys()) {
+            if (!frame.seenKeys.has(k)) {
+              matched = false;
+              break;
+            }
+          }
+        }
+      }
+      if (matched) {
+        survivingExact.add(eid);
+      }
+    }
+    if (this.frames.length > 0) {
+      const parent = this.frames[this.frames.length - 1]!;
+      if (parent.exactActive.size > 0) {
+        const nextParentExact = new Set<ExactId>();
+        for (const peid of parent.exactActive) {
+          const ceid = frame.parentExactMap.get(peid);
+          if (ceid !== undefined && survivingExact.has(ceid)) {
+            nextParentExact.add(peid);
+          }
+        }
+        parent.exactActive = nextParentExact;
+      }
+    }
 
     const hasOuterAnyOf =
       this.frames.length > 0 && this.hasAnyOfAtOrAbove(this.frames.length - 1);
@@ -1859,6 +2306,14 @@ export class SchemaStreamTracker {
 
     const surviving = new Set<NodeId>();
     const leafViolations: Array<{ ptr: string; code: SchemaViolationCode; detail: string }> = [];
+
+    const hasExactMatch = (nid: NodeId): boolean => {
+      const roots = this.spec.nodeExactRoots(nid);
+      for (let i = 0; i < roots.length; i += 1) {
+        if (survivingExact.has(roots[i]!)) return true;
+      }
+      return false;
+    };
 
     if (frame.activeNodes.size > 0) {
       for (const nid of frame.activeNodes) {
@@ -1878,16 +2333,17 @@ export class SchemaStreamTracker {
           if (node.maxLength !== undefined && frame.charLen > node.maxLength) {
             ok = false;
           }
-          if (ok && node.enumValues !== undefined && valForChecks !== null) {
-            if (!node.enumValues.some((ev) => jsonRfc6902Equals(valForChecks, ev))) {
-              ok = false;
-              if (!inAnyOf) {
-                leafViolations.push({
-                  ptr: frame.pointer,
-                  code: "EnumMismatch",
-                  detail: "value not in enum",
-                });
-              }
+          if (frame.failed && !inAnyOf) {
+            ok = false;
+          }
+          if (ok && node.enumValues !== undefined && !hasExactMatch(nid)) {
+            ok = false;
+            if (!inAnyOf) {
+              leafViolations.push({
+                ptr: frame.pointer,
+                code: "EnumMismatch",
+                detail: "value not in enum",
+              });
             }
           }
         } else if (frame.kind === "array" && node.kind === "array") {
@@ -1902,6 +2358,9 @@ export class SchemaStreamTracker {
             }
           }
           if (node.maxItems !== undefined && frame.itemCount > node.maxItems) {
+            ok = false;
+          }
+          if (frame.failed && !inAnyOf) {
             ok = false;
           }
         } else if (frame.kind === "object" && node.kind === "object") {
@@ -1923,7 +2382,7 @@ export class SchemaStreamTracker {
             ok = false;
           }
         } else if (node.kind === "const") {
-          if (valForChecks !== null && !jsonRfc6902Equals(valForChecks, node.value)) {
+          if (!hasExactMatch(nid)) {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
@@ -1933,11 +2392,11 @@ export class SchemaStreamTracker {
               });
             }
           }
+          if (frame.failed && !inAnyOf) {
+            ok = false;
+          }
         } else if (node.kind === "enum") {
-          if (
-            valForChecks !== null &&
-            !node.values.some((ev) => jsonRfc6902Equals(valForChecks, ev))
-          ) {
+          if (!hasExactMatch(nid)) {
             ok = false;
             if (!inAnyOf) {
               leafViolations.push({
@@ -1946,6 +2405,9 @@ export class SchemaStreamTracker {
                 detail: "value not in enum",
               });
             }
+          }
+          if (frame.failed && !inAnyOf) {
+            ok = false;
           }
         } else if (node.kind === "any") {
           ok = true;
@@ -1956,6 +2418,12 @@ export class SchemaStreamTracker {
           surviving.add(nid);
         }
       }
+    }
+
+    if (this.frames.length === 0) {
+      this.rootCompleted = true;
+      this.rootFailed = frame.failed || surviving.size === 0;
+      this.rootActiveNodes = this.rootFailed ? [] : Array.from(surviving);
     }
 
     if (surviving.size === 0) {
@@ -2202,7 +2670,7 @@ export function completeProvisionalWithSchema(
   inFlight: InFlightState,
   maxDocBytes = 134_217_728,
 ): CompletionReport {
-  const completedPointers = Array.from(inFlight.completedPointers).sort(compareUnicodeCodePoints);
+  const completedPointers = inFlight.completedPointers.slice();
   if (snapshot.root.kind === "pending") {
     return {
       root: { kind: "pending" },
@@ -2212,23 +2680,57 @@ export function completeProvisionalWithSchema(
     };
   }
 
+  const hasLiveTrackerState = inFlight.liveFrames.length > 0 || inFlight.rootCompleted;
+  const completedLookup = hasLiveTrackerState ? null : new FastStringSet(createRandomHashKey4());
+  if (completedLookup !== null) {
+    for (let i = 0; i < completedPointers.length; i += 1) {
+      completedLookup.add(completedPointers[i]!);
+    }
+  }
+
   type Step =
     | {
         readonly kind: "enter";
         readonly val: JsonValue;
         readonly ptr: string;
         readonly candidates: Set<NodeId>;
+        readonly liveDepth: number | null;
+        readonly ancestorFailed: boolean;
       }
     | { readonly kind: "finish-array"; readonly len: number }
     | { readonly kind: "finish-object"; readonly keys: string[] };
 
-  const rootCands = new Set<NodeId>(schema.expanded(schema.rootId));
+  let rootCands: Set<NodeId>;
+  let rootLiveDepth: number | null;
+  let rootFailed: boolean;
+  if (inFlight.liveFrames.length > 0) {
+    const lf = inFlight.liveFrames[0]!;
+    rootLiveDepth = 0;
+    rootFailed = lf.failed;
+    rootCands = lf.failed ? new Set() : new Set<NodeId>(lf.activeNodes);
+  } else if (inFlight.rootCompleted) {
+    rootLiveDepth = null;
+    rootFailed = inFlight.rootFailed;
+    rootCands = inFlight.rootFailed ? new Set() : new Set<NodeId>(inFlight.rootActiveNodes);
+  } else {
+    rootLiveDepth = null;
+    rootFailed = false;
+    rootCands = new Set<NodeId>(schema.expanded(schema.rootId));
+  }
+
   const stack: Step[] = [
-    { kind: "enter", val: snapshot.root.value, ptr: "", candidates: rootCands },
+    {
+      kind: "enter",
+      val: snapshot.root.value,
+      ptr: "",
+      candidates: rootCands,
+      liveDepth: rootLiveDepth,
+      ancestorFailed: rootFailed,
+    },
   ];
   const results: JsonValue[] = [];
-  const filledDefaults = new Set<string>();
-  const missingRequired = new Set<string>();
+  const filledDefaults: string[] = [];
+  const missingRequired: string[] = [];
   let runningBytes = 0;
 
   const addBytes = (delta: number): void => {
@@ -2254,28 +2756,48 @@ export function completeProvisionalWithSchema(
       results.push(obj);
     } else {
       const val = step.val;
+      const liveFrame =
+        step.liveDepth !== null && step.liveDepth < inFlight.liveFrames.length
+          ? inFlight.liveFrames[step.liveDepth]!
+          : null;
+      const nextLiveIdx =
+        step.liveDepth !== null && step.liveDepth + 1 < inFlight.liveFrames.length
+          ? step.liveDepth + 1
+          : null;
+      const nodeFailed = step.ancestorFailed || (liveFrame !== null && liveFrame.failed);
+
       if (Array.isArray(val)) {
         addBytes(2 + (val.length > 1 ? val.length - 1 : 0));
         const surviving = new Set<NodeId>();
-        for (const cid of step.candidates) {
-          const n = schema.node(cid);
-          if (n.kind === "any") {
-            surviving.add(cid);
-          } else if (n.kind === "array") {
-            let ok = n.maxItems === undefined || val.length <= n.maxItems;
-            if (ok && n.items !== undefined) {
-              for (let i = 0; i < val.length; i += 1) {
-                const iptr = childPointerFromSlot(step.ptr, { kind: "index", index: i });
-                if (
-                  inFlight.completedPointers.has(iptr) &&
-                  !valueMatchesSchemaIter(val[i]!, n.items, schema)
-                ) {
-                  ok = false;
-                  break;
+        if (!nodeFailed) {
+          if (liveFrame !== null) {
+            for (let i = 0; i < liveFrame.activeNodes.length; i += 1) {
+              surviving.add(liveFrame.activeNodes[i]!);
+            }
+          } else {
+            for (const cid of step.candidates) {
+              const n = schema.node(cid);
+              if (n.kind === "any") {
+                surviving.add(cid);
+              } else if (n.kind === "array") {
+                let ok = n.maxItems === undefined || val.length <= n.maxItems;
+                if (ok && n.items !== undefined) {
+                  for (let i = 0; i < val.length; i += 1) {
+                    const isDone =
+                      completedLookup === null
+                        ? true
+                        : completedLookup.has(
+                            childPointerFromSlot(step.ptr, { kind: "index", index: i }),
+                          );
+                    if (isDone && !valueMatchesSchemaIter(val[i]!, n.items, schema)) {
+                      ok = false;
+                      break;
+                    }
+                  }
                 }
+                if (ok) surviving.add(cid);
               }
             }
-            if (ok) surviving.add(cid);
           }
         }
         const childCands = new Set<NodeId>();
@@ -2288,11 +2810,30 @@ export function completeProvisionalWithSchema(
         }
         stack.push({ kind: "finish-array", len: val.length });
         for (let i = val.length - 1; i >= 0; i -= 1) {
+          let childLive: number | null = null;
+          if (nextLiveIdx !== null) {
+            const nf = inFlight.liveFrames[nextLiveIdx]!;
+            if (nf.slot.kind === "index" && nf.slot.index === i) {
+              childLive = nextLiveIdx;
+            }
+          }
+          let cCands: Set<NodeId>;
+          let cFailed: boolean;
+          if (childLive !== null) {
+            const clf = inFlight.liveFrames[childLive]!;
+            cFailed = nodeFailed || clf.failed;
+            cCands = cFailed ? new Set() : new Set<NodeId>(clf.activeNodes);
+          } else {
+            cFailed = nodeFailed;
+            cCands = new Set(childCands);
+          }
           stack.push({
             kind: "enter",
             val: val[i]!,
             ptr: childPointerFromSlot(step.ptr, { kind: "index", index: i }),
-            candidates: new Set(childCands),
+            candidates: cCands,
+            liveDepth: childLive,
+            ancestorFailed: cFailed,
           });
         }
       } else if (isPlainJsonObject(val)) {
@@ -2301,46 +2842,72 @@ export function completeProvisionalWithSchema(
           inFlight.activePointer !== null
             ? activeDirectChildKey(step.ptr, inFlight.activePointer)
             : null;
+        const openChildKey =
+          nextLiveIdx !== null && inFlight.liveFrames[nextLiveIdx]!.slot.kind === "key"
+            ? (inFlight.liveFrames[nextLiveIdx]!.slot as { kind: "key"; key: string }).key
+            : null;
 
         const surviving = new Set<NodeId>();
-        for (const cid of step.candidates) {
-          const n = schema.node(cid);
-          if (n.kind === "any") {
-            surviving.add(cid);
-          } else if (n.kind === "object") {
-            let ok = true;
-            if (
-              activeKeyHere !== null &&
-              !n.additionalProperties &&
-              !n.properties.has(activeKeyHere)
-            ) {
-              ok = false;
-            }
-            if (ok) {
-              for (let i = 0; i < presentKeys.length; i += 1) {
-                const k = presentKeys[i]!;
-                const cptr = childPointerFromSlot(step.ptr, { kind: "key", key: k });
-                const pid = n.properties.get(k);
-                if (pid !== undefined) {
-                  if (
-                    inFlight.completedPointers.has(cptr) &&
-                    !valueMatchesSchemaIter(val[k]!, pid, schema)
-                  ) {
-                    ok = false;
-                    break;
-                  }
-                } else if (!n.additionalProperties) {
-                  ok = false;
-                  break;
+        if (!nodeFailed) {
+          if (liveFrame !== null) {
+            for (let i = 0; i < liveFrame.activeNodes.length; i += 1) {
+              const cid = liveFrame.activeNodes[i]!;
+              const n = schema.node(cid);
+              if (n.kind === "any") {
+                surviving.add(cid);
+              } else if (n.kind === "object") {
+                if (
+                  activeKeyHere === null ||
+                  n.additionalProperties ||
+                  n.properties.has(activeKeyHere)
+                ) {
+                  surviving.add(cid);
                 }
               }
             }
-            if (ok) surviving.add(cid);
+          } else {
+            for (const cid of step.candidates) {
+              const n = schema.node(cid);
+              if (n.kind === "any") {
+                surviving.add(cid);
+              } else if (n.kind === "object") {
+                let ok = true;
+                if (
+                  activeKeyHere !== null &&
+                  !n.additionalProperties &&
+                  !n.properties.has(activeKeyHere)
+                ) {
+                  ok = false;
+                }
+                if (ok) {
+                  for (let i = 0; i < presentKeys.length; i += 1) {
+                    const k = presentKeys[i]!;
+                    const pid = n.properties.get(k);
+                    if (pid !== undefined) {
+                      const isDone =
+                        completedLookup === null
+                          ? true
+                          : completedLookup.has(
+                              childPointerFromSlot(step.ptr, { kind: "key", key: k }),
+                            );
+                      if (isDone && !valueMatchesSchemaIter(val[k]!, pid, schema)) {
+                        ok = false;
+                        break;
+                      }
+                    } else if (!n.additionalProperties) {
+                      ok = false;
+                      break;
+                    }
+                  }
+                }
+                if (ok) surviving.add(cid);
+              }
+            }
           }
         }
 
         let resolvedObjId: NodeId | null = null;
-        if (surviving.size === 1) {
+        if (!nodeFailed && surviving.size === 1) {
           const onlyId = surviving.values().next().value as NodeId;
           if (schema.node(onlyId).kind === "object") {
             resolvedObjId = onlyId;
@@ -2355,30 +2922,40 @@ export function completeProvisionalWithSchema(
             for (let i = 0; i < propKeys.length; i += 1) {
               const pk = propKeys[i]!;
               if (hasOwnDataProperty(val, pk)) continue;
+              if (activeKeyHere === pk || openChildKey === pk) continue;
               const cptr = childPointerFromSlot(step.ptr, { kind: "key", key: pk });
-              if (inFlight.activePointer === cptr || inFlight.partialStringPointers.has(cptr)) {
+              if (inFlight.activePointer === cptr || inFlight.partialStringPointer === cptr) {
                 continue;
               }
               const defVal = schema.node(objNode.properties.get(pk)!).defaultValue;
               if (defVal !== undefined) {
                 injected.set(pk, defVal);
-                filledDefaults.add(cptr);
+                filledDefaults.push(cptr);
               }
             }
             for (const rk of objNode.required) {
               const cptr = childPointerFromSlot(step.ptr, { kind: "key", key: rk });
-              if (!inFlight.completedPointers.has(cptr) && !filledDefaults.has(cptr)) {
-                missingRequired.add(cptr);
+              let isComplete: boolean;
+              if (injected.has(rk)) {
+                isComplete = true;
+              } else if (hasLiveTrackerState) {
+                isComplete =
+                  hasOwnDataProperty(val, rk) && openChildKey !== rk && activeKeyHere !== rk;
+              } else {
+                isComplete = completedLookup !== null && completedLookup.has(cptr);
+              }
+              if (!isComplete) {
+                missingRequired.push(cptr);
               }
             }
           }
         }
 
-        const keySet = new Set<string>(presentKeys);
+        const allKeys: string[] = presentKeys.slice();
         for (const ik of injected.keys()) {
-          keySet.add(ik);
+          allKeys.push(ik);
         }
-        const allKeys = Array.from(keySet).sort(compareUnicodeCodePoints);
+        allKeys.sort(compareUnicodeCodePoints);
 
         let overhead = 2 + (allKeys.length > 1 ? allKeys.length - 1 : 0);
         for (let i = 0; i < allKeys.length; i += 1) {
@@ -2391,13 +2968,29 @@ export function completeProvisionalWithSchema(
           const k = allKeys[i]!;
           const cptr = childPointerFromSlot(step.ptr, { kind: "key", key: k });
           if (hasOwnDataProperty(val, k)) {
-            const childCands = new Set<NodeId>();
-            for (const cid of surviving) {
-              const n = schema.node(cid);
-              const croot =
-                n.kind === "object" ? (n.properties.get(k) ?? ANY_NODE_ID) : ANY_NODE_ID;
-              for (const eid of schema.expanded(croot)) {
-                childCands.add(eid);
+            let childLive: number | null = null;
+            if (nextLiveIdx !== null) {
+              const nf = inFlight.liveFrames[nextLiveIdx]!;
+              if (nf.slot.kind === "key" && nf.slot.key === k) {
+                childLive = nextLiveIdx;
+              }
+            }
+            let childCands: Set<NodeId>;
+            let cFailed: boolean;
+            if (childLive !== null) {
+              const clf = inFlight.liveFrames[childLive]!;
+              cFailed = nodeFailed || clf.failed;
+              childCands = cFailed ? new Set() : new Set<NodeId>(clf.activeNodes);
+            } else {
+              cFailed = nodeFailed;
+              childCands = new Set<NodeId>();
+              for (const cid of surviving) {
+                const n = schema.node(cid);
+                const croot =
+                  n.kind === "object" ? (n.properties.get(k) ?? ANY_NODE_ID) : ANY_NODE_ID;
+                for (const eid of schema.expanded(croot)) {
+                  childCands.add(eid);
+                }
               }
             }
             childSteps.push({
@@ -2405,6 +2998,8 @@ export function completeProvisionalWithSchema(
               val: val[k]!,
               ptr: cptr,
               candidates: childCands,
+              liveDepth: childLive,
+              ancestorFailed: cFailed,
             });
           } else {
             childSteps.push({
@@ -2412,6 +3007,8 @@ export function completeProvisionalWithSchema(
               val: injected.get(k)!,
               ptr: cptr,
               candidates: new Set(),
+              liveDepth: null,
+              ancestorFailed: false,
             });
           }
         }
@@ -2429,8 +3026,8 @@ export function completeProvisionalWithSchema(
 
   return {
     root: { kind: "value", value: results.pop()! },
-    filledDefaults: Array.from(filledDefaults).sort(compareUnicodeCodePoints),
-    missingRequired: Array.from(missingRequired).sort(compareUnicodeCodePoints),
+    filledDefaults: filledDefaults.sort(compareUnicodeCodePoints),
+    missingRequired: missingRequired.sort(compareUnicodeCodePoints),
     completedPointers,
   };
 }
@@ -2470,7 +3067,6 @@ export class SchemaToolCallPatcher {
         duplicateKeyPolicy: "reject-duplicate",
         numberMode: "raw-lexeme",
         retainDocumentTree: true,
-        limits: { maxEmittedBytes: Number.MAX_SAFE_INTEGER },
       },
     );
     if (resolved.duplicateKeyPolicy !== "reject-duplicate") {

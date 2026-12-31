@@ -738,18 +738,31 @@ pub fn serialize_full_patch_ops(ops: &[FullPatchOp]) -> String {
 pub struct FullPatchLimits {
     pub replay: ReplayLimits,
     /// Cumulative canonical UTF-8 bytes produced by `copy` across a single transaction.
-    pub max_tx_cloned_bytes: usize,
+    /// When `None`, defaults to `replay.max_replay_doc_bytes`.
+    pub max_tx_cloned_bytes: Option<usize>,
     /// Cumulative JSON nodes produced by `copy` across a single transaction.
     pub max_tx_cloned_nodes: usize,
     /// Cumulative JSON nodes traversed while measuring subtrees across a single transaction.
     pub max_tx_traversal_nodes: usize,
 }
 
+impl FullPatchLimits {
+    /// Returns the effective per-transaction clone byte cap, defaulting to
+    /// `self.replay.max_replay_doc_bytes` when `self.max_tx_cloned_bytes` is `None`.
+    #[inline]
+    pub const fn effective_max_tx_cloned_bytes(&self) -> usize {
+        match self.max_tx_cloned_bytes {
+            Some(v) => v,
+            None => self.replay.max_replay_doc_bytes,
+        }
+    }
+}
+
 impl Default for FullPatchLimits {
     fn default() -> Self {
         let replay = ReplayLimits::default();
         Self {
-            max_tx_cloned_bytes: replay.max_replay_doc_bytes,
+            max_tx_cloned_bytes: None,
             max_tx_cloned_nodes: 1_000_000,
             max_tx_traversal_nodes: 4_000_000,
             replay,
@@ -786,6 +799,7 @@ pub enum FullPatchError {
     MaxTxClonedBytesExceeded,
     MaxTxClonedNodesExceeded,
     MaxTxTraversalNodesExceeded,
+    MaxOutputBytesExceeded,
     MergePatchNullValueAmbiguity { path: String },
     InvalidPatchJson(String),
 }
@@ -810,6 +824,7 @@ impl FullPatchError {
             Self::MaxTxClonedBytesExceeded => "MaxTxClonedBytesExceeded",
             Self::MaxTxClonedNodesExceeded => "MaxTxClonedNodesExceeded",
             Self::MaxTxTraversalNodesExceeded => "MaxTxTraversalNodesExceeded",
+            Self::MaxOutputBytesExceeded => "MaxOutputBytesExceeded",
             Self::MergePatchNullValueAmbiguity { .. } => "MergePatchNullValueAmbiguity",
             Self::InvalidPatchJson(_) => "InvalidPatchJson",
         }
@@ -825,6 +840,7 @@ impl FullPatchError {
                 | Self::MaxTxClonedBytesExceeded
                 | Self::MaxTxClonedNodesExceeded
                 | Self::MaxTxTraversalNodesExceeded
+                | Self::MaxOutputBytesExceeded
         )
     }
 
@@ -899,6 +915,7 @@ impl fmt::Display for FullPatchError {
             Self::MaxTxClonedBytesExceeded => write!(f, "max_tx_cloned_bytes exceeded"),
             Self::MaxTxClonedNodesExceeded => write!(f, "max_tx_cloned_nodes exceeded"),
             Self::MaxTxTraversalNodesExceeded => write!(f, "max_tx_traversal_nodes exceeded"),
+            Self::MaxOutputBytesExceeded => write!(f, "max_output_bytes exceeded"),
             Self::MergePatchNullValueAmbiguity { path } => {
                 write!(
                     f,
@@ -1758,7 +1775,7 @@ impl FullPatchEngine {
                 .cloned_bytes
                 .checked_add(src_metrics.canonical_bytes)
                 .ok_or(FullPatchError::MaxTxClonedBytesExceeded)?;
-            if next_cloned_bytes > self.limits.max_tx_cloned_bytes {
+            if next_cloned_bytes > self.limits.effective_max_tx_cloned_bytes() {
                 return Err(FullPatchError::MaxTxClonedBytesExceeded);
             }
             let next_cloned_nodes = tx_stats
@@ -1861,7 +1878,7 @@ impl FullPatchEngine {
             .cloned_bytes
             .checked_add(src_metrics.canonical_bytes)
             .ok_or(FullPatchError::MaxTxClonedBytesExceeded)?;
-        if next_cloned_bytes > self.limits.max_tx_cloned_bytes {
+        if next_cloned_bytes > self.limits.effective_max_tx_cloned_bytes() {
             return Err(FullPatchError::MaxTxClonedBytesExceeded);
         }
         let next_cloned_nodes = tx_stats
@@ -2612,6 +2629,7 @@ struct DigestNode<'a> {
     h1: u64,
     h2: u64,
     subtree_nodes: usize,
+    canonical_bytes: usize,
     children: NodeChildren<'a>,
 }
 
@@ -2682,6 +2700,7 @@ fn build_digest_table<'a>(
                         h1,
                         h2,
                         subtree_nodes: 1,
+                        canonical_bytes: 4,
                         children: NodeChildren::Leaf,
                     });
                     child_ids_stack.push(id);
@@ -2697,23 +2716,28 @@ fn build_digest_table<'a>(
                         h1,
                         h2,
                         subtree_nodes: 1,
+                        canonical_bytes: if *b { 4 } else { 5 },
                         children: NodeChildren::Leaf,
                     });
                     child_ids_stack.push(id);
                 }
                 JsonValue::Number(num) => {
-                    let (h1, h2) = match num {
-                        JsonNumber::Raw(raw) => keys.hash_pair(|h| {
-                            20u8.hash(h);
-                            raw.as_bytes().hash(h);
-                        }),
+                    let (h1, h2, canonical_bytes) = match num {
+                        JsonNumber::Raw(raw) => {
+                            let (a, b) = keys.hash_pair(|h| {
+                                20u8.hash(h);
+                                raw.as_bytes().hash(h);
+                            });
+                            (a, b, raw.len())
+                        }
                         other => {
                             let mut buf = Vec::with_capacity(32);
                             other.write_canonical(&mut buf);
-                            keys.hash_pair(|h| {
+                            let (a, b) = keys.hash_pair(|h| {
                                 21u8.hash(h);
                                 buf.as_slice().hash(h);
-                            })
+                            });
+                            (a, b, buf.len())
                         }
                     };
                     let id = nodes.len();
@@ -2722,6 +2746,7 @@ fn build_digest_table<'a>(
                         h1,
                         h2,
                         subtree_nodes: 1,
+                        canonical_bytes,
                         children: NodeChildren::Leaf,
                     });
                     child_ids_stack.push(id);
@@ -2737,6 +2762,7 @@ fn build_digest_table<'a>(
                         h1,
                         h2,
                         subtree_nodes: 1,
+                        canonical_bytes: 2usize.saturating_add(json_escaped_content_len(s)),
                         children: NodeChildren::Leaf,
                     });
                     child_ids_stack.push(id);
@@ -2752,6 +2778,7 @@ fn build_digest_table<'a>(
                         h1: 0,
                         h2: 0,
                         subtree_nodes: 1,
+                        canonical_bytes: 2,
                         children: NodeChildren::Array(Vec::new()),
                     });
                     stack.push(Step::FinishArray(id));
@@ -2770,6 +2797,7 @@ fn build_digest_table<'a>(
                         h1: 0,
                         h2: 0,
                         subtree_nodes: 1,
+                        canonical_bytes: 2,
                         children: NodeChildren::Object(Vec::new()),
                     });
                     stack.push(Step::FinishObject(id));
@@ -2786,8 +2814,10 @@ fn build_digest_table<'a>(
                 let split_at = child_ids_stack.len() - len;
                 let children = child_ids_stack.split_off(split_at);
                 let mut total_nodes = 1usize;
+                let mut canonical_bytes = 2usize.saturating_add(len.saturating_sub(1));
                 for &cid in &children {
                     total_nodes = total_nodes.saturating_add(nodes[cid].subtree_nodes);
+                    canonical_bytes = canonical_bytes.saturating_add(nodes[cid].canonical_bytes);
                 }
                 let (h1, h2) = keys.hash_pair(|h| {
                     4u8.hash(h);
@@ -2802,6 +2832,7 @@ fn build_digest_table<'a>(
                 nodes[id].h1 = h1;
                 nodes[id].h2 = h2;
                 nodes[id].subtree_nodes = total_nodes;
+                nodes[id].canonical_bytes = canonical_bytes;
                 nodes[id].children = NodeChildren::Array(children);
                 child_ids_stack.push(id);
             }
@@ -2815,8 +2846,13 @@ fn build_digest_table<'a>(
                 let child_ids = child_ids_stack.split_off(split_at);
                 let mut entries: Vec<(&'a str, usize)> = Vec::with_capacity(len);
                 let mut total_nodes = 1usize;
+                let mut canonical_bytes = 2usize.saturating_add(len.saturating_sub(1));
                 for ((k, _), cid) in map.iter().zip(child_ids) {
                     total_nodes = total_nodes.saturating_add(nodes[cid].subtree_nodes);
+                    let key_wire = 3usize.saturating_add(json_escaped_content_len(k));
+                    canonical_bytes = canonical_bytes
+                        .saturating_add(key_wire)
+                        .saturating_add(nodes[cid].canonical_bytes);
                     entries.push((k.as_str(), cid));
                 }
                 let (h1, h2) = keys.hash_pair(|h| {
@@ -2833,6 +2869,7 @@ fn build_digest_table<'a>(
                 nodes[id].h1 = h1;
                 nodes[id].h2 = h2;
                 nodes[id].subtree_nodes = total_nodes;
+                nodes[id].canonical_bytes = canonical_bytes;
                 nodes[id].children = NodeChildren::Object(entries);
                 child_ids_stack.push(id);
             }
@@ -2997,11 +3034,18 @@ impl<'a> PairVerifier<'a> {
 // Bidirectional RFC 6902 diffing.
 // ---------------------------------------------------------------------------
 
+/// Default serialized output-byte cap for RFC 6902 diffing (256 MiB, aligned
+/// with [`crate::ParserLimits::max_emitted_bytes`]).
+pub const DEFAULT_DIFF_MAX_OUTPUT_BYTES: usize = 268_435_456;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffOptions {
     pub max_depth: usize,
     pub max_ops: usize,
     pub emit_test_guards: bool,
+    /// Cumulative canonical JSON output-byte cap across all emitted operations
+    /// (including `inverse` operations when generating a [`BidirectionalPatch`]).
+    pub max_output_bytes: usize,
 }
 
 impl Default for DiffOptions {
@@ -3010,6 +3054,7 @@ impl Default for DiffOptions {
             max_depth: 256,
             max_ops: 1_000_000,
             emit_test_guards: false,
+            max_output_bytes: DEFAULT_DIFF_MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -3043,6 +3088,40 @@ impl BidirectionalPatch {
     }
 }
 
+#[inline]
+fn ascii_usize_len(mut n: usize) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0usize;
+    while n > 0 {
+        digits += 1;
+        n /= 10;
+    }
+    digits
+}
+
+#[inline]
+fn rfc6901_and_json_escaped_key_segment_len(key: &str) -> usize {
+    let mut len = 1usize; // leading '/'
+    for b in key.bytes() {
+        len += match b {
+            b'~' | b'/' => 2,
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+fn append_index_pointer_segment(index: usize, out: &mut String) {
+    out.push('/');
+    let mut buf = Vec::with_capacity(20);
+    write_u64_ascii(index as u64, &mut buf);
+    out.push_str(std::str::from_utf8(&buf).expect("ASCII index"));
+}
+
 fn child_key_pointer(parent: &str, key: &str) -> String {
     let mut s = String::with_capacity(parent.len() + rfc6901_key_segment_len(key));
     s.push_str(parent);
@@ -3053,10 +3132,7 @@ fn child_key_pointer(parent: &str, key: &str) -> String {
 fn child_index_pointer(parent: &str, index: usize) -> String {
     let mut s = String::with_capacity(parent.len() + 21);
     s.push_str(parent);
-    s.push('/');
-    let mut buf = Vec::with_capacity(20);
-    write_u64_ascii(index as u64, &mut buf);
-    s.push_str(std::str::from_utf8(&buf).expect("ASCII index"));
+    append_index_pointer_segment(index, &mut s);
     s
 }
 
@@ -3113,67 +3189,168 @@ fn diff_core(
         node_visits: from_nodes.len().saturating_add(to_nodes.len()),
     };
 
+    let initial_framing = if build_inverse { 27usize } else { 2usize };
+    if initial_framing > opts.max_output_bytes {
+        return Err(FullPatchError::MaxOutputBytesExceeded);
+    }
+    let mut output_bytes = initial_framing;
+
     let mut verifier = PairVerifier::new(&from_nodes, &to_nodes);
     let mut forward: Vec<FullPatchOp> = Vec::new();
     let mut inverse_groups: Vec<Vec<FullPatchOp>> = Vec::new();
     let mut inverse_op_count = 0usize;
 
+    enum PathSeg<'a> {
+        Root,
+        Key(&'a str),
+        Index(usize),
+    }
+
     enum DiffTask<'a> {
+        PopSegment {
+            prev_ptr_len: usize,
+            prev_esc_len: usize,
+        },
         Compare {
-            ptr: String,
+            seg: PathSeg<'a>,
             u: usize,
             v: usize,
         },
         EmitAdd {
-            ptr: String,
-            new_val: &'a JsonValue,
+            seg: PathSeg<'a>,
+            to_id: usize,
         },
         EmitRemove {
-            ptr: String,
-            old_val: &'a JsonValue,
+            seg: PathSeg<'a>,
+            from_id: usize,
         },
         EmitReplace {
-            ptr: String,
-            old_val: &'a JsonValue,
-            new_val: &'a JsonValue,
+            seg: PathSeg<'a>,
+            from_id: usize,
+            to_id: usize,
         },
     }
 
-    let push_forward =
-        |forward: &mut Vec<FullPatchOp>, op: FullPatchOp| -> Result<(), FullPatchError> {
-            if forward.len() >= opts.max_ops {
-                return Err(FullPatchError::MaxOpsExceeded);
+    let op_esc_path_len = |cur_esc_len: usize, seg: &PathSeg<'_>| -> usize {
+        match seg {
+            PathSeg::Root => cur_esc_len,
+            PathSeg::Key(k) => {
+                cur_esc_len.saturating_add(rfc6901_and_json_escaped_key_segment_len(k))
             }
-            forward.push(op);
-            Ok(())
-        };
-
-    let push_inverse_group = |groups: &mut Vec<Vec<FullPatchOp>>,
-                              inv_count: &mut usize,
-                              group: Vec<FullPatchOp>|
-     -> Result<(), FullPatchError> {
-        let next = inv_count
-            .checked_add(group.len())
-            .ok_or(FullPatchError::MaxOpsExceeded)?;
-        if next > opts.max_ops {
-            return Err(FullPatchError::MaxOpsExceeded);
+            PathSeg::Index(idx) => cur_esc_len
+                .saturating_add(1)
+                .saturating_add(ascii_usize_len(*idx)),
         }
-        *inv_count = next;
-        groups.push(group);
+    };
+
+    let materialize_ptr = |cur_ptr: &str, seg: &PathSeg<'_>| -> String {
+        match seg {
+            PathSeg::Root => cur_ptr.to_owned(),
+            PathSeg::Key(k) => child_key_pointer(cur_ptr, k),
+            PathSeg::Index(idx) => child_index_pointer(cur_ptr, *idx),
+        }
+    };
+
+    let charge_bytes = |running: &mut usize, delta: usize| -> Result<(), FullPatchError> {
+        let next = running
+            .checked_add(delta)
+            .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+        if next > opts.max_output_bytes {
+            return Err(FullPatchError::MaxOutputBytesExceeded);
+        }
+        *running = next;
         Ok(())
     };
 
+    let mut cur_ptr = String::new();
+    let mut cur_ptr_esc_len = 0usize;
     let mut worklist: Vec<DiffTask<'_>> = vec![DiffTask::Compare {
-        ptr: String::new(),
+        seg: PathSeg::Root,
         u: from_root,
         v: to_root,
     }];
 
     while let Some(task) = worklist.pop() {
         match task {
-            DiffTask::EmitAdd { ptr, new_val } => {
+            DiffTask::PopSegment {
+                prev_ptr_len,
+                prev_esc_len,
+            } => {
+                cur_ptr.truncate(prev_ptr_len);
+                cur_ptr_esc_len = prev_esc_len;
+            }
+            DiffTask::EmitAdd { seg, to_id } => {
+                let inv_count_delta = if build_inverse {
+                    if opts.emit_test_guards {
+                        2usize
+                    } else {
+                        1usize
+                    }
+                } else {
+                    0usize
+                };
                 if build_inverse {
-                    let mut inv = Vec::with_capacity(if opts.emit_test_guards { 2 } else { 1 });
+                    let next_inv = inverse_op_count
+                        .checked_add(inv_count_delta)
+                        .ok_or(FullPatchError::MaxOpsExceeded)?;
+                    if next_inv > opts.max_ops {
+                        return Err(FullPatchError::MaxOpsExceeded);
+                    }
+                }
+                if forward.len() >= opts.max_ops {
+                    return Err(FullPatchError::MaxOpsExceeded);
+                }
+
+                let esc_path = op_esc_path_len(cur_ptr_esc_len, &seg);
+                let new_bytes = to_nodes[to_id].canonical_bytes;
+                let fwd_add_wire = 31usize
+                    .checked_add(esc_path)
+                    .and_then(|b| b.checked_add(new_bytes))
+                    .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                let mut total_delta = if forward.is_empty() { 0usize } else { 1usize }
+                    .checked_add(fwd_add_wire)
+                    .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+
+                if build_inverse {
+                    let inv_rm_wire = 25usize
+                        .checked_add(esc_path)
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                    let inv_delta = if opts.emit_test_guards {
+                        let inv_test_wire = 32usize
+                            .checked_add(esc_path)
+                            .and_then(|b| b.checked_add(new_bytes))
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                        let lead_comma = if inverse_op_count == 0 {
+                            0usize
+                        } else {
+                            1usize
+                        };
+                        lead_comma
+                            .checked_add(inv_test_wire)
+                            .and_then(|b| b.checked_add(1))
+                            .and_then(|b| b.checked_add(inv_rm_wire))
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                    } else {
+                        let lead_comma = if inverse_op_count == 0 {
+                            0usize
+                        } else {
+                            1usize
+                        };
+                        lead_comma
+                            .checked_add(inv_rm_wire)
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                    };
+                    total_delta = total_delta
+                        .checked_add(inv_delta)
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                }
+
+                charge_bytes(&mut output_bytes, total_delta)?;
+
+                let ptr = materialize_ptr(&cur_ptr, &seg);
+                let new_val = to_nodes[to_id].value;
+                if build_inverse {
+                    let mut inv = Vec::with_capacity(inv_count_delta);
                     if opts.emit_test_guards {
                         inv.push(FullPatchOp::Test {
                             path: ptr.clone(),
@@ -3181,61 +3358,192 @@ fn diff_core(
                         });
                     }
                     inv.push(FullPatchOp::Remove { path: ptr.clone() });
-                    push_inverse_group(&mut inverse_groups, &mut inverse_op_count, inv)?;
+                    inverse_op_count += inv.len();
+                    inverse_groups.push(inv);
                 }
-                push_forward(
-                    &mut forward,
-                    FullPatchOp::Add {
-                        path: ptr,
-                        value: new_val.clone(),
-                    },
-                )?;
+                forward.push(FullPatchOp::Add {
+                    path: ptr,
+                    value: new_val.clone(),
+                });
             }
-            DiffTask::EmitRemove { ptr, old_val } => {
-                if opts.emit_test_guards {
-                    push_forward(
-                        &mut forward,
-                        FullPatchOp::Test {
-                            path: ptr.clone(),
-                            value: old_val.clone(),
-                        },
-                    )?;
+            DiffTask::EmitRemove { seg, from_id } => {
+                let fwd_count_delta = if opts.emit_test_guards {
+                    2usize
+                } else {
+                    1usize
+                };
+                let next_fwd = forward
+                    .len()
+                    .checked_add(fwd_count_delta)
+                    .ok_or(FullPatchError::MaxOpsExceeded)?;
+                if next_fwd > opts.max_ops {
+                    return Err(FullPatchError::MaxOpsExceeded);
                 }
-                push_forward(&mut forward, FullPatchOp::Remove { path: ptr.clone() })?;
+                if build_inverse && inverse_op_count >= opts.max_ops {
+                    return Err(FullPatchError::MaxOpsExceeded);
+                }
+
+                let esc_path = op_esc_path_len(cur_ptr_esc_len, &seg);
+                let old_bytes = from_nodes[from_id].canonical_bytes;
+                let fwd_rm_wire = 25usize
+                    .checked_add(esc_path)
+                    .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                let mut total_delta = if opts.emit_test_guards {
+                    let fwd_test_wire = 32usize
+                        .checked_add(esc_path)
+                        .and_then(|b| b.checked_add(old_bytes))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                    let lead_comma = if forward.is_empty() { 0usize } else { 1usize };
+                    lead_comma
+                        .checked_add(fwd_test_wire)
+                        .and_then(|b| b.checked_add(1))
+                        .and_then(|b| b.checked_add(fwd_rm_wire))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                } else {
+                    let lead_comma = if forward.is_empty() { 0usize } else { 1usize };
+                    lead_comma
+                        .checked_add(fwd_rm_wire)
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                };
+
                 if build_inverse {
-                    push_inverse_group(
-                        &mut inverse_groups,
-                        &mut inverse_op_count,
-                        vec![FullPatchOp::Add {
-                            path: ptr,
-                            value: old_val.clone(),
-                        }],
-                    )?;
+                    let inv_add_wire = 31usize
+                        .checked_add(esc_path)
+                        .and_then(|b| b.checked_add(old_bytes))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                    let lead_comma = if inverse_op_count == 0 {
+                        0usize
+                    } else {
+                        1usize
+                    };
+                    total_delta = total_delta
+                        .checked_add(lead_comma)
+                        .and_then(|b| b.checked_add(inv_add_wire))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                }
+
+                charge_bytes(&mut output_bytes, total_delta)?;
+
+                let ptr = materialize_ptr(&cur_ptr, &seg);
+                let old_val = from_nodes[from_id].value;
+                if opts.emit_test_guards {
+                    forward.push(FullPatchOp::Test {
+                        path: ptr.clone(),
+                        value: old_val.clone(),
+                    });
+                }
+                forward.push(FullPatchOp::Remove { path: ptr.clone() });
+                if build_inverse {
+                    inverse_op_count += 1;
+                    inverse_groups.push(vec![FullPatchOp::Add {
+                        path: ptr,
+                        value: old_val.clone(),
+                    }]);
                 }
             }
             DiffTask::EmitReplace {
-                ptr,
-                old_val,
-                new_val,
+                seg,
+                from_id,
+                to_id,
             } => {
-                if opts.emit_test_guards {
-                    push_forward(
-                        &mut forward,
-                        FullPatchOp::Test {
-                            path: ptr.clone(),
-                            value: old_val.clone(),
-                        },
-                    )?;
+                let count_delta = if opts.emit_test_guards {
+                    2usize
+                } else {
+                    1usize
+                };
+                let next_fwd = forward
+                    .len()
+                    .checked_add(count_delta)
+                    .ok_or(FullPatchError::MaxOpsExceeded)?;
+                if next_fwd > opts.max_ops {
+                    return Err(FullPatchError::MaxOpsExceeded);
                 }
-                push_forward(
-                    &mut forward,
-                    FullPatchOp::Replace {
-                        path: ptr.clone(),
-                        value: new_val.clone(),
-                    },
-                )?;
                 if build_inverse {
-                    let mut inv = Vec::with_capacity(if opts.emit_test_guards { 2 } else { 1 });
+                    let next_inv = inverse_op_count
+                        .checked_add(count_delta)
+                        .ok_or(FullPatchError::MaxOpsExceeded)?;
+                    if next_inv > opts.max_ops {
+                        return Err(FullPatchError::MaxOpsExceeded);
+                    }
+                }
+
+                let esc_path = op_esc_path_len(cur_ptr_esc_len, &seg);
+                let old_bytes = from_nodes[from_id].canonical_bytes;
+                let new_bytes = to_nodes[to_id].canonical_bytes;
+                let fwd_rep_wire = 35usize
+                    .checked_add(esc_path)
+                    .and_then(|b| b.checked_add(new_bytes))
+                    .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                let mut total_delta = if opts.emit_test_guards {
+                    let fwd_test_wire = 32usize
+                        .checked_add(esc_path)
+                        .and_then(|b| b.checked_add(old_bytes))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                    let lead_comma = if forward.is_empty() { 0usize } else { 1usize };
+                    lead_comma
+                        .checked_add(fwd_test_wire)
+                        .and_then(|b| b.checked_add(1))
+                        .and_then(|b| b.checked_add(fwd_rep_wire))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                } else {
+                    let lead_comma = if forward.is_empty() { 0usize } else { 1usize };
+                    lead_comma
+                        .checked_add(fwd_rep_wire)
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                };
+
+                if build_inverse {
+                    let inv_rep_wire = 35usize
+                        .checked_add(esc_path)
+                        .and_then(|b| b.checked_add(old_bytes))
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                    let inv_delta = if opts.emit_test_guards {
+                        let inv_test_wire = 32usize
+                            .checked_add(esc_path)
+                            .and_then(|b| b.checked_add(new_bytes))
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                        let lead_comma = if inverse_op_count == 0 {
+                            0usize
+                        } else {
+                            1usize
+                        };
+                        lead_comma
+                            .checked_add(inv_test_wire)
+                            .and_then(|b| b.checked_add(1))
+                            .and_then(|b| b.checked_add(inv_rep_wire))
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                    } else {
+                        let lead_comma = if inverse_op_count == 0 {
+                            0usize
+                        } else {
+                            1usize
+                        };
+                        lead_comma
+                            .checked_add(inv_rep_wire)
+                            .ok_or(FullPatchError::MaxOutputBytesExceeded)?
+                    };
+                    total_delta = total_delta
+                        .checked_add(inv_delta)
+                        .ok_or(FullPatchError::MaxOutputBytesExceeded)?;
+                }
+
+                charge_bytes(&mut output_bytes, total_delta)?;
+
+                let ptr = materialize_ptr(&cur_ptr, &seg);
+                let old_val = from_nodes[from_id].value;
+                let new_val = to_nodes[to_id].value;
+                if opts.emit_test_guards {
+                    forward.push(FullPatchOp::Test {
+                        path: ptr.clone(),
+                        value: old_val.clone(),
+                    });
+                }
+                forward.push(FullPatchOp::Replace {
+                    path: ptr.clone(),
+                    value: new_val.clone(),
+                });
+                if build_inverse {
+                    let mut inv = Vec::with_capacity(count_delta);
                     if opts.emit_test_guards {
                         inv.push(FullPatchOp::Test {
                             path: ptr.clone(),
@@ -3246,10 +3554,11 @@ fn diff_core(
                         path: ptr,
                         value: old_val.clone(),
                     });
-                    push_inverse_group(&mut inverse_groups, &mut inverse_op_count, inv)?;
+                    inverse_op_count += inv.len();
+                    inverse_groups.push(inv);
                 }
             }
-            DiffTask::Compare { ptr, u, v } => {
+            DiffTask::Compare { seg, u, v } => {
                 stats.node_visits = stats.node_visits.saturating_add(1);
                 if verifier.subtrees_equal(u, v, &mut stats.node_visits) {
                     continue;
@@ -3257,6 +3566,29 @@ fn diff_core(
 
                 match (&from_nodes[u].children, &to_nodes[v].children) {
                     (NodeChildren::Object(cu), NodeChildren::Object(cv)) => {
+                        match seg {
+                            PathSeg::Root => {}
+                            PathSeg::Key(k) => {
+                                worklist.push(DiffTask::PopSegment {
+                                    prev_ptr_len: cur_ptr.len(),
+                                    prev_esc_len: cur_ptr_esc_len,
+                                });
+                                append_rfc6901_key_segment(k, &mut cur_ptr);
+                                cur_ptr_esc_len = cur_ptr_esc_len
+                                    .saturating_add(rfc6901_and_json_escaped_key_segment_len(k));
+                            }
+                            PathSeg::Index(idx) => {
+                                worklist.push(DiffTask::PopSegment {
+                                    prev_ptr_len: cur_ptr.len(),
+                                    prev_esc_len: cur_ptr_esc_len,
+                                });
+                                append_index_pointer_segment(idx, &mut cur_ptr);
+                                cur_ptr_esc_len = cur_ptr_esc_len
+                                    .saturating_add(1)
+                                    .saturating_add(ascii_usize_len(idx));
+                            }
+                        }
+
                         let mut sub_tasks: Vec<DiffTask<'_>> =
                             Vec::with_capacity(cu.len().max(cv.len()));
                         let mut iu = 0usize;
@@ -3266,21 +3598,21 @@ fn diff_core(
                                 (Some(&(ku, cid_u)), Some(&(kv, cid_v))) => match ku.cmp(kv) {
                                     Ordering::Less => {
                                         sub_tasks.push(DiffTask::EmitRemove {
-                                            ptr: child_key_pointer(&ptr, ku),
-                                            old_val: from_nodes[cid_u].value,
+                                            seg: PathSeg::Key(ku),
+                                            from_id: cid_u,
                                         });
                                         iu += 1;
                                     }
                                     Ordering::Greater => {
                                         sub_tasks.push(DiffTask::EmitAdd {
-                                            ptr: child_key_pointer(&ptr, kv),
-                                            new_val: to_nodes[cid_v].value,
+                                            seg: PathSeg::Key(kv),
+                                            to_id: cid_v,
                                         });
                                         iv += 1;
                                     }
                                     Ordering::Equal => {
                                         sub_tasks.push(DiffTask::Compare {
-                                            ptr: child_key_pointer(&ptr, ku),
+                                            seg: PathSeg::Key(ku),
                                             u: cid_u,
                                             v: cid_v,
                                         });
@@ -3290,15 +3622,15 @@ fn diff_core(
                                 },
                                 (Some(&(ku, cid_u)), None) => {
                                     sub_tasks.push(DiffTask::EmitRemove {
-                                        ptr: child_key_pointer(&ptr, ku),
-                                        old_val: from_nodes[cid_u].value,
+                                        seg: PathSeg::Key(ku),
+                                        from_id: cid_u,
                                     });
                                     iu += 1;
                                 }
                                 (None, Some(&(kv, cid_v))) => {
                                     sub_tasks.push(DiffTask::EmitAdd {
-                                        ptr: child_key_pointer(&ptr, kv),
-                                        new_val: to_nodes[cid_v].value,
+                                        seg: PathSeg::Key(kv),
+                                        to_id: cid_v,
                                     });
                                     iv += 1;
                                 }
@@ -3310,6 +3642,29 @@ fn diff_core(
                         }
                     }
                     (NodeChildren::Array(cu), NodeChildren::Array(cv)) => {
+                        match seg {
+                            PathSeg::Root => {}
+                            PathSeg::Key(k) => {
+                                worklist.push(DiffTask::PopSegment {
+                                    prev_ptr_len: cur_ptr.len(),
+                                    prev_esc_len: cur_ptr_esc_len,
+                                });
+                                append_rfc6901_key_segment(k, &mut cur_ptr);
+                                cur_ptr_esc_len = cur_ptr_esc_len
+                                    .saturating_add(rfc6901_and_json_escaped_key_segment_len(k));
+                            }
+                            PathSeg::Index(idx) => {
+                                worklist.push(DiffTask::PopSegment {
+                                    prev_ptr_len: cur_ptr.len(),
+                                    prev_esc_len: cur_ptr_esc_len,
+                                });
+                                append_index_pointer_segment(idx, &mut cur_ptr);
+                                cur_ptr_esc_len = cur_ptr_esc_len
+                                    .saturating_add(1)
+                                    .saturating_add(ascii_usize_len(idx));
+                            }
+                        }
+
                         let n = cu.len();
                         let m = cv.len();
                         let mut prefix = 0usize;
@@ -3349,7 +3704,7 @@ fn diff_core(
                         for off in 0..overlap {
                             let idx = prefix + off;
                             sub_tasks.push(DiffTask::Compare {
-                                ptr: child_index_pointer(&ptr, idx),
+                                seg: PathSeg::Index(idx),
                                 u: cu[idx],
                                 v: cv[idx],
                             });
@@ -3359,8 +3714,8 @@ fn diff_core(
                             for off in (overlap..from_mid).rev() {
                                 let idx = prefix + off;
                                 sub_tasks.push(DiffTask::EmitRemove {
-                                    ptr: child_index_pointer(&ptr, idx),
-                                    old_val: from_nodes[cu[idx]].value,
+                                    seg: PathSeg::Index(idx),
+                                    from_id: cu[idx],
                                 });
                             }
                         }
@@ -3369,8 +3724,8 @@ fn diff_core(
                             for off in overlap..to_mid {
                                 let idx = prefix + off;
                                 sub_tasks.push(DiffTask::EmitAdd {
-                                    ptr: child_index_pointer(&ptr, idx),
-                                    new_val: to_nodes[cv[idx]].value,
+                                    seg: PathSeg::Index(idx),
+                                    to_id: cv[idx],
                                 });
                             }
                         }
@@ -3380,9 +3735,9 @@ fn diff_core(
                     }
                     _ => {
                         worklist.push(DiffTask::EmitReplace {
-                            ptr,
-                            old_val: from_nodes[u].value,
-                            new_val: to_nodes[v].value,
+                            seg,
+                            from_id: u,
+                            to_id: v,
                         });
                     }
                 }
@@ -3913,6 +4268,7 @@ mod tests {
             max_depth: 512,
             max_ops: 1000,
             emit_test_guards: false,
+            ..DiffOptions::default()
         };
         let (bidir, stats) = diff_core(&from_doc, &to_doc, opts, true, &forced).unwrap();
         assert_eq!(bidir.forward.len(), 1);
@@ -3977,7 +4333,7 @@ mod tests {
         let doc = JsonValue::Object(root_map);
         let initial_canon = doc.to_canonical_json();
         let limits = FullPatchLimits {
-            max_tx_cloned_bytes: 262_144,
+            max_tx_cloned_bytes: Some(262_144),
             ..FullPatchLimits::default()
         };
         let mut engine = FullPatchEngine::new(doc, limits).unwrap();
