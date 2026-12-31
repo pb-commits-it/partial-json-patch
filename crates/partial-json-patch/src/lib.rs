@@ -26,6 +26,7 @@ pub mod lexer;
 pub mod patch;
 pub mod replay;
 pub mod rfc_patch;
+pub mod schema;
 pub mod sse;
 pub mod stack;
 pub mod utf8;
@@ -50,6 +51,13 @@ pub use rfc_patch::{
     parse_full_patch_json, serialize_full_patch_ops, write_full_patch_ops_json, BidirectionalPatch,
     CanonicalDecimal, DiffOptions, DiffStats, FullPatchEngine, FullPatchError, FullPatchLimits,
     FullPatchOp, FullPatchStats, MergePatchLimits, MergePatchNullPolicy, SignedBigInt,
+};
+pub use schema::{
+    complete_provisional_with_schema, CompletionReport, InFlightState, NodeId,
+    RetainedValueOverflowPolicy, SchemaError, SchemaEvent, SchemaFinishOutput, SchemaLimits,
+    SchemaNode, SchemaPushOutput, SchemaSpec, SchemaStreamTracker, SchemaToolCallError,
+    SchemaToolCallPatcher, SchemaTrackerConfig, SchemaValidationMode, SchemaViolation,
+    SchemaViolationCode, ANY_NODE_ID,
 };
 pub use sse::{
     CompletedSseDocument, DiscriminatorRule, ScalarDiscriminator, SseEnvelopeConfig, SseEofPolicy,
@@ -1409,6 +1417,49 @@ impl PartialJsonPatcher {
             root,
             bytes_consumed: self.bytes_consumed(),
         })
+    }
+
+    /// Returns the RFC 6901 pointer of an in-flight value (as soon as an object
+    /// property's `:` / value starts, or while any scalar/string leaf is open).
+    pub(crate) fn current_in_flight_pointer(&self) -> Option<String> {
+        let in_scalar = matches!(
+            self.cursor,
+            CursorState::InValueString { .. }
+                | CursorState::InNumber { .. }
+                | CursorState::InKeyword { .. }
+        );
+        if self.stack.is_empty() {
+            return if in_scalar { Some(String::new()) } else { None };
+        }
+
+        let last_idx = self.stack.len() - 1;
+        let top_has_active = match &self.stack[last_idx].kind {
+            FrameKind::Object {
+                state, active_key, ..
+            } => active_key.is_some() && (*state == ObjState::ExpectValue || in_scalar),
+            FrameKind::Array { .. } => in_scalar,
+        };
+        if !top_has_active {
+            return None;
+        }
+
+        let mut ptr = String::new();
+        for frame in &self.stack {
+            match &frame.kind {
+                FrameKind::Object {
+                    active_key: Some(k),
+                    ..
+                } => {
+                    patch::append_rfc6901_key_segment(k, &mut ptr);
+                }
+                FrameKind::Array { next_index, .. } => {
+                    ptr.push('/');
+                    ptr.push_str(&next_index.to_string());
+                }
+                _ => return None,
+            }
+        }
+        Some(ptr)
     }
 
     /// Finalizes the JSON stream at EOF (five-step EOF finalization order).

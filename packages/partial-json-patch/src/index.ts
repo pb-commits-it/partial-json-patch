@@ -1209,6 +1209,43 @@ export class PartialJsonPatcher {
     };
   }
 
+  /**
+   * Returns the RFC 6901 pointer of an in-flight value (as soon as an object
+   * property's `:` / value starts, or while any scalar/string leaf is open).
+   */
+  currentInFlightPointer(): string | null {
+    const inScalar =
+      this.cursor.kind === "in-value-string" ||
+      this.cursor.kind === "in-number" ||
+      this.cursor.kind === "in-keyword";
+    if (this.stack.length === 0) {
+      return inScalar ? "" : null;
+    }
+    const top = this.stack[this.stack.length - 1]!.frame;
+    const topHasActive =
+      top.kind === "object"
+        ? top.activeKey !== null && (top.state === "expect-value" || inScalar)
+        : inScalar;
+    if (!topHasActive) {
+      return null;
+    }
+    let ptr = "";
+    for (let i = 0; i < this.stack.length; i += 1) {
+      const f = this.stack[i]!.frame;
+      if (f.kind === "object") {
+        if (f.activeKey === null) return null;
+        const esc =
+          f.activeKey.includes("~") || f.activeKey.includes("/")
+            ? f.activeKey.replace(/~/g, "~0").replace(/\//g, "~1")
+            : f.activeKey;
+        ptr += `/${esc}`;
+      } else {
+        ptr += `/${f.nextIndex}`;
+      }
+    }
+    return ptr;
+  }
+
   private pendingByteUtf8Coords(): SourceCoords | null {
     if (this.cursor.kind === "in-object-key") {
       return this.keyLexer.pendingUtf8Coords();
@@ -1360,6 +1397,32 @@ export {
   type MergePatchLimits,
   type MergePatchNullPolicy,
 } from "./rfc_patch.js";
+export {
+  ANY_NODE_ID,
+  DEFAULT_SCHEMA_LIMITS,
+  DEFAULT_SCHEMA_TRACKER_CONFIG,
+  SchemaError,
+  SchemaSpec,
+  SchemaStreamTracker,
+  SchemaToolCallPatcher,
+  completeProvisionalWithSchema,
+  serializeCompletionReport,
+  serializeSchemaEvent,
+  type CompletionReport,
+  type InFlightState,
+  type NodeId,
+  type RetainedValueOverflowPolicy,
+  type SchemaErrorCode,
+  type SchemaEvent,
+  type SchemaFinishOutput,
+  type SchemaLimits,
+  type SchemaNode,
+  type SchemaPushOutput,
+  type SchemaTrackerConfig,
+  type SchemaValidationMode,
+  type SchemaViolation,
+  type SchemaViolationCode,
+} from "./schema.js";
 export {
   ADD_WIRE_OVERHEAD_BYTES,
   REPLACE_WIRE_OVERHEAD_BYTES,

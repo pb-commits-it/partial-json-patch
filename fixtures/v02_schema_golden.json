@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "stream_vectors": [
+    {
+      "name": "tool_call_in_flight_completion",
+      "schema": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"urn:example:search\",\"title\":\"SearchArgs\",\"description\":\"Pure metadata annotations ignored\",\"examples\":[{\"query\":\"rust\",\"limit\":10}],\"$comment\":\"ok\",\"readOnly\":false,\"writeOnly\":false,\"deprecated\":false,\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":32},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":10},\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"deep\"],\"default\":\"fast\"}},\"required\":[\"query\",\"limit\"],\"additionalProperties\":false}",
+      "mode": "strict-fail-closed",
+      "chunks": [
+        "{\"query\":\"he",
+        "llo\",\"limit\":1",
+        "5}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"limit\":10,\"mode\":\"fast\",\"query\":\"he\"},\"filled_defaults\":[\"/limit\",\"/mode\"],\"missing_required\":[\"/query\"],\"completed_pointers\":[]}"
+        },
+        {
+          "chunk_index": 1,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"mode\":\"fast\",\"query\":\"hello\"},\"filled_defaults\":[\"/mode\"],\"missing_required\":[\"/limit\"],\"completed_pointers\":[\"/query\"]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/query\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/query\",\"delta\":\"he\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/query\",\"delta\":\"llo\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/query\",\"value\":\"hello\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/limit\",\"value\":15}",
+        "{\"kind\":\"required_fields_ready\",\"pointer\":\"\",\"satisfied\":[\"limit\",\"query\"]}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"limit\":15,\"query\":\"hello\"}}"
+      ]
+    },
+    {
+      "name": "any_of_mixed_array_negative",
+      "schema": "{\"anyOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}]}",
+      "mode": "strict-fail-closed",
+      "chunks": [
+        "[\"a\", 1]"
+      ],
+      "expected_strict_error": "AnyOfNoMatch",
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"array\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/0\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/0\",\"delta\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/0\",\"value\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/1\",\"value\":1}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}"
+      ]
+    },
+    {
+      "name": "any_of_discriminated_union_negative_forward_order",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"x\":{\"type\":\"string\",\"default\":\"def_a\"}},\"required\":[\"kind\",\"x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"},\"y\":{\"type\":\"integer\",\"default\":99}},\"required\":[\"kind\",\"y\"],\"additionalProperties\":false}]}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"kind\":\"a\",\"y\":",
+        "5}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"kind\":\"a\"},\"filled_defaults\":[],\"missing_required\":[],\"completed_pointers\":[\"/kind\"]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/kind\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/kind\",\"delta\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/kind\",\"value\":\"a\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/y\",\"value\":5}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"kind\":\"a\",\"y\":5}}"
+      ]
+    },
+    {
+      "name": "any_of_discriminated_union_negative_reversed_order",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"x\":{\"type\":\"string\",\"default\":\"def_a\"}},\"required\":[\"kind\",\"x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"},\"y\":{\"type\":\"integer\",\"default\":99}},\"required\":[\"kind\",\"y\"],\"additionalProperties\":false}]}",
+      "mode": "strict-fail-closed",
+      "chunks": [
+        "{\"y\":5,\"kind\":\"a\"}"
+      ],
+      "expected_strict_error": "AnyOfNoMatch",
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/y\",\"value\":5}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/kind\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/kind\",\"delta\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/kind\",\"value\":\"a\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}"
+      ]
+    },
+    {
+      "name": "any_of_discriminated_union_valid",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"x\":{\"type\":\"string\",\"default\":\"def_a\"}},\"required\":[\"kind\",\"x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"},\"y\":{\"type\":\"integer\",\"default\":99}},\"required\":[\"kind\",\"y\"],\"additionalProperties\":false}]}",
+      "mode": "strict-fail-closed",
+      "chunks": [
+        "{\"kind\":\"a\",",
+        "\"x\":\"ok\"}"
+      ],
+      "snapshots_after_chunk": [
+        {
+          "chunk_index": 0,
+          "expected_report": "{\"state\":\"provisional\",\"value\":{\"kind\":\"a\",\"x\":\"def_a\"},\"filled_defaults\":[\"/x\"],\"missing_required\":[],\"completed_pointers\":[\"/kind\"]}"
+        }
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/kind\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/kind\",\"delta\":\"a\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/kind\",\"value\":\"a\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/x\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/x\",\"delta\":\"ok\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/x\",\"value\":\"ok\"}",
+        "{\"kind\":\"required_fields_ready\",\"pointer\":\"\",\"satisfied\":[\"kind\",\"x\"]}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"kind\":\"a\",\"x\":\"ok\"}}"
+      ]
+    },
+    {
+      "name": "diagnostic_collect_multiple_independent_violations",
+      "schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":10},\"b\":{\"type\":\"string\",\"maxLength\":2},\"c\":{\"type\":\"boolean\"}},\"required\":[\"a\",\"b\",\"c\"],\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"a\":5,\"b\":\"xyz\"}"
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/a\",\"value\":5}",
+        "{\"kind\":\"violation\",\"pointer\":\"/a\",\"code\":\"NumberBelowMinimum\",\"detail\":\"number < minimum 10\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/b\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/b\",\"delta\":\"xyz\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"/b\",\"code\":\"StringTooLong\",\"detail\":\"string length 3 > maxLength 2\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/b\",\"value\":\"xyz\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"a\":5,\"b\":\"xyz\"}}",
+        "{\"kind\":\"violation\",\"pointer\":\"/c\",\"code\":\"MissingRequiredField\",\"detail\":\"missing required property\"}"
+      ]
+    },
+    {
+      "name": "any_of_location_root_scalar_const_mismatch",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"},\"x\":{\"type\":\"string\"}},\"required\":[\"kind\",\"x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"},\"y\":{\"type\":\"integer\"}},\"required\":[\"kind\",\"y\"],\"additionalProperties\":false}]}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"kind\":5}"
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/kind\",\"value\":5}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"kind\":5}}"
+      ]
+    },
+    {
+      "name": "any_of_location_mid_string_outer_root_and_nested_field",
+      "schema": "{\"type\":\"object\",\"properties\":{\"val\":{\"anyOf\":[{\"type\":\"string\",\"maxLength\":3},{\"type\":\"integer\"}]},\"other\":{\"type\":\"integer\"}},\"required\":[\"val\",\"other\"],\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"val\":\"abc",
+        "d\",\"other\":\"bad\"}"
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/val\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/val\",\"delta\":\"abc\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/val\",\"delta\":\"d\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"/val\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/val\",\"value\":\"abcd\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/other\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"/other\",\"code\":\"TypeMismatch\",\"detail\":\"expected integer, got string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/other\",\"delta\":\"bad\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/other\",\"value\":\"bad\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"other\":\"bad\",\"val\":\"abcd\"}}"
+      ]
+    },
+    {
+      "name": "any_of_location_mid_string_at_root_union",
+      "schema": "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\",\"maxLength\":3}},\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\",\"maxLength\":2}},\"additionalProperties\":false}]}",
+      "mode": "strict-fail-closed",
+      "chunks": [
+        "{\"tag\":\"abc",
+        "d\"}"
+      ],
+      "expected_strict_error": "AnyOfNoMatch",
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/tag\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/tag\",\"delta\":\"abc\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/tag\",\"delta\":\"d\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"\",\"code\":\"AnyOfNoMatch\",\"detail\":\"value matched 0 anyOf branches\"}"
+      ]
+    },
+    {
+      "name": "unicode_scalar_length_emoji_ok_and_overflow",
+      "schema": "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1},\"too_long\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1}},\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"ok\":\"😀\",\"too_long\":\"😀😀\"}"
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/ok\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/ok\",\"delta\":\"😀\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/ok\",\"value\":\"😀\"}",
+        "{\"kind\":\"field_started\",\"pointer\":\"/too_long\",\"value_kind\":\"string\"}",
+        "{\"kind\":\"field_string_delta\",\"pointer\":\"/too_long\",\"delta\":\"😀😀\"}",
+        "{\"kind\":\"violation\",\"pointer\":\"/too_long\",\"code\":\"StringTooLong\",\"detail\":\"string length 2 > maxLength 1\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/too_long\",\"value\":\"😀😀\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"ok\":\"😀\",\"too_long\":\"😀😀\"}}"
+      ]
+    },
+    {
+      "name": "exact_decimal_bounds_beyond_safe_int_and_1e400",
+      "schema": "{\"type\":\"object\",\"properties\":{\"big\":{\"type\":\"integer\",\"maximum\":9007199254740992},\"huge\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+      "mode": "diagnostic-collect",
+      "chunks": [
+        "{\"big\":9007199254740993,\"huge\":1e400}"
+      ],
+      "expected_events": [
+        "{\"kind\":\"field_started\",\"pointer\":\"\",\"value_kind\":\"object\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/big\",\"value\":9007199254740993}",
+        "{\"kind\":\"violation\",\"pointer\":\"/big\",\"code\":\"NumberAboveMaximum\",\"detail\":\"number > maximum 9007199254740992\"}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"/huge\",\"value\":1e400}",
+        "{\"kind\":\"field_completed\",\"pointer\":\"\",\"value\":{\"big\":9007199254740993,\"huge\":1e400}}"
+      ]
+    }
+  ],
+  "invalid_schemas": [
+    { "name": "reject_ref", "schema": "{\"$ref\":\"#/defs/a\"}" },
+    { "name": "reject_dynamic_ref", "schema": "{\"$dynamicRef\":\"#meta\"}" },
+    { "name": "reject_pattern", "schema": "{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"}" },
+    { "name": "reject_format", "schema": "{\"type\":\"string\",\"format\":\"email\"}" },
+    { "name": "reject_one_of", "schema": "{\"oneOf\":[{\"type\":\"string\"}]}" },
+    { "name": "reject_all_of", "schema": "{\"allOf\":[{\"type\":\"string\"}]}" },
+    { "name": "reject_not", "schema": "{\"not\":{\"type\":\"null\"}}" },
+    { "name": "reject_if_then", "schema": "{\"if\":{\"type\":\"object\"},\"then\":{\"type\":\"object\"}}" },
+    { "name": "reject_dependent_required", "schema": "{\"type\":\"object\",\"dependentRequired\":{\"a\":[\"b\"]}}" },
+    { "name": "reject_pattern_properties", "schema": "{\"type\":\"object\",\"patternProperties\":{\"^x\":{}}}" },
+    { "name": "reject_prefix_items", "schema": "{\"type\":\"array\",\"prefixItems\":[{\"type\":\"string\"}]}" },
+    { "name": "reject_unique_items", "schema": "{\"type\":\"array\",\"uniqueItems\":true}" },
+    { "name": "reject_exclusive_minimum", "schema": "{\"type\":\"integer\",\"exclusiveMinimum\":0}" },
+    { "name": "reject_exclusive_maximum", "schema": "{\"type\":\"integer\",\"exclusiveMaximum\":10}" },
+    { "name": "reject_multiple_of", "schema": "{\"type\":\"integer\",\"multipleOf\":2}" },
+    { "name": "reject_union_type", "schema": "{\"type\":[\"string\",\"null\"]}" },
+    { "name": "reject_schema_additional_properties", "schema": "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}}" }
+  ]
+}
