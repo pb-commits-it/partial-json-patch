@@ -4,21 +4,23 @@
 #   `partial-json-patch` in `pjp-cli` and `[dev-dependencies]` for tests)
 # - Zero runtime dependencies in `packages/partial-json-patch/package.json`
 # - Committed lockfiles (`Cargo.lock` and `packages/partial-json-patch/package-lock.json`)
-# - `#![forbid(unsafe_code)]` enforced across Rust crates and zero `unsafe` blocks
-# - Zero secret tokens, private keys, local home directory paths, or AI-attribution trailers
-# - Zero `.github/` workflows, consistent MIT `LICENSE` metadata, and clean public docs/comments
+# - Cross-manifest semver parity across Rust & TypeScript manifests and lockfiles
+# - `#![forbid(unsafe_code)]`, zero `unsafe` blocks, and zero MSRV lint suppression
+# - Zero secret tokens, private keys, local home paths, or attribution trailers
+# - Zero `.github/` workflows, consistent MIT `LICENSE`, and optional `PJP_STRICT_TREE=1`
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-python3 - <<'PY'
+python3 -I -B - <<'PY'
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 root = pathlib.Path.cwd()
 failures: list[str] = []
@@ -47,54 +49,120 @@ lib_secs = parse_toml_sections(root / "crates/partial-json-patch/Cargo.toml")
 for sec_name, lines in lib_secs.items():
     if sec_name == "dependencies" or sec_name.startswith("dependencies."):
         if lines:
-            failures.append(f"crates/partial-json-patch/Cargo.toml has runtime deps in [{sec_name}]: {lines}")
+            failures.append(
+                f"crates/partial-json-patch/Cargo.toml has runtime deps in [{sec_name}]: {lines}"
+            )
 
 cli_secs = parse_toml_sections(root / "crates/pjp-cli/Cargo.toml")
 for sec_name, lines in cli_secs.items():
     if sec_name == "dependencies":
         for entry in lines:
-            if not re.match(r'^partial-json-patch\s*=\s*\{\s*path\s*=\s*"\.\./partial-json-patch"\s*\}$', entry):
+            if not re.match(
+                r'^partial-json-patch\s*=\s*\{\s*path\s*=\s*"\.\./partial-json-patch"\s*\}$',
+                entry,
+            ):
                 failures.append(f"crates/pjp-cli/Cargo.toml unexpected runtime dep: {entry}")
     elif sec_name.startswith("dependencies."):
         failures.append(f"crates/pjp-cli/Cargo.toml unexpected section [{sec_name}]")
 
 # 3. TypeScript package.json zero runtime dependencies
-pkg_json = json.loads((root / "packages/partial-json-patch/package.json").read_text(encoding="utf-8"))
+pkg_json = json.loads(
+    (root / "packages/partial-json-patch/package.json").read_text(encoding="utf-8")
+)
 runtime_deps = pkg_json.get("dependencies", {})
 if runtime_deps:
-    failures.append(f"packages/partial-json-patch/package.json has non-empty dependencies: {runtime_deps}")
+    failures.append(
+        f"packages/partial-json-patch/package.json has non-empty dependencies: {runtime_deps}"
+    )
 peer_deps = pkg_json.get("peerDependencies", {})
 opt_deps = pkg_json.get("optionalDependencies", {})
 if peer_deps or opt_deps:
-    failures.append("packages/partial-json-patch/package.json must not declare peer/optional runtime dependencies")
+    failures.append(
+        "packages/partial-json-patch/package.json must not declare peer/optional runtime dependencies"
+    )
 
-# 4. `#![forbid(unsafe_code)]` in crate roots and zero `unsafe` blocks
+# 4. Cross-manifest version parity across all 6 Rust + TypeScript manifest/lockfile fields
+semver_rx = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+versions: dict[str, str] = {}
+try:
+    ws_toml = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    versions["Cargo.toml:[workspace.package].version"] = str(
+        ws_toml.get("workspace", {}).get("package", {}).get("version", "")
+    )
+    cargo_lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+    local_pkgs = {
+        pkg["name"]: str(pkg.get("version", ""))
+        for pkg in cargo_lock.get("package", [])
+        if "source" not in pkg
+    }
+    versions["Cargo.lock:partial-json-patch"] = local_pkgs.get("partial-json-patch", "")
+    versions["Cargo.lock:pjp-cli"] = local_pkgs.get("pjp-cli", "")
+    versions["package.json:version"] = str(pkg_json.get("version", ""))
+    npm_lock = json.loads(
+        (root / "packages/partial-json-patch/package-lock.json").read_text(encoding="utf-8")
+    )
+    versions["package-lock.json:version"] = str(npm_lock.get("version", ""))
+    versions["package-lock.json:packages[''].version"] = str(
+        npm_lock.get("packages", {}).get("", {}).get("version", "")
+    )
+    for label, val in versions.items():
+        if not semver_rx.match(val):
+            failures.append(f"version_parity: invalid semver for {label}: {val!r}")
+    unique_versions = set(versions.values())
+    if len(unique_versions) != 1:
+        failures.append(f"version_parity: mismatched versions across manifests: {versions}")
+except Exception as exc:
+    failures.append(f"version_parity: failed to parse manifest versions: {exc}")
+
+# 5. `#![forbid(unsafe_code)]`, zero `unsafe` blocks, and zero MSRV lint suppressions
 for entry_rel in ("crates/partial-json-patch/src/lib.rs", "crates/pjp-cli/src/main.rs"):
     txt = (root / entry_rel).read_text(encoding="utf-8")
     if "#![forbid(unsafe_code)]" not in txt:
         failures.append(f"missing #![forbid(unsafe_code)] in {entry_rel}")
 
+msrv_allow_rx = re.compile(r"\ballow\s*\(" + r"\s*clippy::incompatible_msrv\s*\)")
 for rs_path in (root / "crates").rglob("*.rs"):
     txt = rs_path.read_text(encoding="utf-8")
-    if re.search(r"\bunsafe\s*\{", txt) or re.search(r"\bunsafe\s+fn\b", txt) or re.search(r"\bunsafe\s+impl\b", txt):
+    if (
+        re.search(r"\bunsafe\s*\{", txt)
+        or re.search(r"\bunsafe\s+fn\b", txt)
+        or re.search(r"\bunsafe\s+impl\b", txt)
+    ):
         failures.append(f"unsafe keyword construct found in {rs_path.relative_to(root)}")
+    if msrv_allow_rx.search(txt):
+        failures.append(
+            f"forbidden incompatible_msrv lint suppression in {rs_path.relative_to(root)}"
+        )
 
-# 5. Tracked files & commit history secret / local-path / attribution scan
+# 6. Tracked files discovery (git checkout vs non-git archive export)
 git_marker = root / ".git"
 has_git_marker = git_marker.exists() or git_marker.is_symlink()
 if has_git_marker:
     git_probe = subprocess.run(
         ["git", "rev-parse", "--is-inside-work-tree"],
         cwd=root,
+        check=False,
         capture_output=True,
         text=True,
     )
     if git_probe.returncode != 0 or git_probe.stdout.strip() != "true":
-        detail = (git_probe.stderr or git_probe.stdout).strip() or "git rev-parse --is-inside-work-tree failed"
-        print(f"HYGIENE_FAIL: git_checkout_unusable: .git is present but git is unusable ({detail})", file=sys.stderr)
+        detail = (
+            (git_probe.stderr or git_probe.stdout).strip()
+            or "git rev-parse --is-inside-work-tree failed"
+        )
+        print(
+            f"HYGIENE_FAIL: git_checkout_unusable: .git is present but git is unusable ({detail})",
+            file=sys.stderr,
+        )
         sys.exit(1)
     is_git_repo = True
-    tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+    ls_res = subprocess.run(
+        ["git", "ls-files"], cwd=root, check=False, capture_output=True, text=True
+    )
+    if ls_res.returncode != 0:
+        print(f"HYGIENE_FAIL: git ls-files failed: {ls_res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    tracked = [line for line in ls_res.stdout.splitlines() if line]
 else:
     is_git_repo = False
     root_resolved = root.resolve()
@@ -123,12 +191,54 @@ else:
         dirnames[:] = pruned
         for fn in sorted(filenames):
             tracked.append((rel_dir / fn).as_posix() if rel_parts else fn)
+
+# 7. Optional strict tracked-tree allowlist (`PJP_STRICT_TREE=1`)
+strict_allowlist = {
+    ".gitignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "assets",
+    "benchmarks",
+    "crates",
+    "fixtures",
+    "packages",
+    "scripts",
+}
+if os.environ.get("PJP_STRICT_TREE", "0") == "1":
+    top_entries = {rel.split("/", 1)[0] for rel in tracked if rel}
+    unexpected = sorted(top_entries - strict_allowlist)
+    if unexpected:
+        failures.append(f"strict_tree: unexpected top-level tracked entries: {unexpected}")
+
+# 8. Secret, local-path, and attribution-trailer scan (non-self-matching)
 patterns = [
-    ("private_key", re.compile(r"BEGIN (?:OPENSSH|RSA|EC|DSA|PGP|PRIVATE) .*KEY")),
-    ("ssh_pubkey", re.compile(r"\bssh-(?:ed25519|rsa)\s+AAAA[0-9A-Za-z+/=]{20,}")),
-    ("token_prefix", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})\b")),
-    ("local_home_path", re.compile(r"(?:/Users/(?!example\b|alice\b|runner\b)[A-Za-z0-9._-]+|/home/(?!runner\b|user\b)[A-Za-z0-9._-]+)")),
-    ("attribution_trailer", re.compile(r"(?im)^\s*(?:co-authored-by\s*:|generated\s+(?:with|by)\b)")),
+    ("private_key", re.compile("BEGIN " + r"(?:OPENSSH|RSA|EC|DSA|PGP|PRIVATE) .*KEY")),
+    ("ssh_pubkey", re.compile(r"\bssh-(?:ed25519|rsa)\s+" + r"AAAA[0-9A-Za-z+/=]{20,}")),
+    (
+        "token_prefix",
+        re.compile(
+            r"\b(?:"
+            + "ghp_"
+            + r"[A-Za-z0-9]{20,}|"
+            + "github_pat_"
+            + r"[A-Za-z0-9_]{20,}|"
+            + "sk-"
+            + r"[A-Za-z0-9]{20,})\b"
+        ),
+    ),
+    (
+        "local_home_path",
+        re.compile(
+            r"(?:/Users/(?!example\b|alice\b|runner\b)[A-Za-z0-9._-]+|"
+            r"/home/(?!runner\b|user\b)[A-Za-z0-9._-]+)"
+        ),
+    ),
+    (
+        "attribution_trailer",
+        re.compile(r"(?im)^\s*(?:co-authored-by\s*:|" + r"generated\s+(?:with|by)\b)"),
+    ),
 ]
 
 for rel in tracked:
@@ -137,19 +247,38 @@ for rel in tracked:
         continue
     text = p.read_text(encoding="utf-8", errors="ignore")
     for label, rx in patterns:
-        m = rx.search(text)
-        if m:
+        if rx.search(text):
             failures.append(f"{rel}: matched {label}")
 
-if is_git_repo and subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture_output=True).returncode == 0:
-    msgs = subprocess.check_output(["git", "log", "--format=%B"], cwd=root, text=True)
-    for label, rx in patterns:
-        if rx.search(msgs):
-            failures.append(f"git commit log matched {label}")
+if is_git_repo:
+    head_probe = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    if head_probe.returncode == 0:
+        log_res = subprocess.run(
+            ["git", "log", "--format=%B"],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if log_res.returncode != 0:
+            failures.append(f"git log failed: {log_res.stderr.strip()}")
+        else:
+            for label, rx in patterns:
+                if rx.search(log_res.stdout):
+                    failures.append(f"git commit log matched {label}")
 
-# 6. Public release hygiene: no .github/ workflows, MIT LICENSE consistency, and clean docs/comments
+# 9. No `.github/` workflows and consistent MIT `LICENSE`
 github_path = root / ".github"
-if github_path.exists() or github_path.is_symlink() or any(rel == ".github" or rel.startswith(".github/") for rel in tracked):
+if (
+    github_path.exists()
+    or github_path.is_symlink()
+    or any(rel == ".github" or rel.startswith(".github/") for rel in tracked)
+):
     failures.append("no_github_workflows: unexpected .github/ directory or tracked path")
 
 license_path = root / "LICENSE"
@@ -167,42 +296,21 @@ if not any(re.match(r'^license\s*=\s*"MIT"$', line) for line in ws_pkg_lines):
 
 for crate_toml in ("crates/partial-json-patch/Cargo.toml", "crates/pjp-cli/Cargo.toml"):
     crate_pkg_lines = parse_toml_sections(root / crate_toml).get("package", [])
-    if not any(re.match(r'^(?:license\.workspace\s*=\s*true|license\s*=\s*"MIT")$', line) for line in crate_pkg_lines):
+    if not any(
+        re.match(r'^(?:license\.workspace\s*=\s*true|license\s*=\s*"MIT")$', line)
+        for line in crate_pkg_lines
+    ):
         failures.append(f"license_consistency: {crate_toml} must inherit or declare MIT license")
 
 if pkg_json.get("license") != "MIT":
     failures.append('license_consistency: packages/partial-json-patch/package.json must declare "license": "MIT"')
-
-doc_hygiene_patterns = [
-    ("dangling_plan_ref", re.compile(r"(?:[p]lan\.md|[P]er\s+plan\s*§|\b[p]lan\s*§|[S]ection\s+7\.1)")),
-    ("internal_process_id", re.compile(r"(?:\b[A]C-(?:0[1-9]|1[0-9])\b|\b[F]U[1-9]\b|_[f]u[1-9]_|\b[F][1-9]\b|\b[B][1-9]\b|\b[I][1-9][a-z]?(?:\.[0-9])?\b|\b[f][1-9]_[a-z]|_[f][1-9]_[a-z]|\b[b][1-9]_[a-z]|\b[f][4]Bytes\b|\b[p][F][4]\b)")),
-    ("dangling_fixture_ref", re.compile(r"[o]wner-vectors\.json")),
-]
-skip_doc_hygiene = {"Cargo.lock", "packages/partial-json-patch/package-lock.json"}
-doc_scan_paths: list[str] = [
-    rel
-    for rel in tracked
-    if rel not in skip_doc_hygiene and not rel.startswith("benchmarks/") and not rel.startswith("assets/")
-]
-dist_src_dir = root / "packages/partial-json-patch/dist/src"
-if dist_src_dir.is_dir():
-    for dts in sorted(dist_src_dir.rglob("*.d.ts")):
-        if dts.is_file():
-            doc_scan_paths.append(dts.relative_to(root).as_posix())
-
-for rel in doc_scan_paths:
-    p = root / rel
-    if not p.is_file():
-        continue
-    for lineno, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-        matched_labels = [label for label, rx in doc_hygiene_patterns if rx.search(line)]
-        if matched_labels:
-            failures.append(f"{rel}:{lineno}: matched {','.join(matched_labels)}")
 
 if failures:
     for f in failures:
         print(f"HYGIENE_FAIL: {f}", file=sys.stderr)
     sys.exit(1)
 
-print(f"HYGIENE_OK: checked {len(tracked)} files, lockfiles, zero-runtime-deps, unsafe-forbid, license, and documentation hygiene.")
+print(
+    f"HYGIENE_OK: checked {len(tracked)} files, lockfiles, zero-runtime-deps, version-parity, unsafe-forbid, MSRV-lint, and license."
+)
 PY

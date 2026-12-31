@@ -18,12 +18,27 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_REPLAY_LIMITS,
   PartialJsonPatcher,
+  RawNumber,
+  SchemaSpec,
+  SchemaToolCallPatcher,
   SseEnvelopeConfig,
   SseJsonPatcher,
+  applyFullPatch,
+  applyMergePatch,
+  cloneJsonValue,
+  defineOwnDataProperty,
+  diffRfc6902,
+  generateMergePatch,
+  serializeCanonicalJson,
+  serializeFullPatchOps,
+  serializeSchemaEvent,
   utf8ByteLength,
   writeBoundedNdjsonLines,
+  type JsonObject,
+  type JsonValue,
   type StringEmitMode,
 } from "./index.js";
+import { sortedOwnDataKeys } from "./value.js";
 
 export const ANALYTICAL_BUDGET_BYTES = 268_435_456n; // 256 MiB
 const WORKLOAD_SEED = 0x504a_5036_32n;
@@ -32,14 +47,18 @@ export type WorkloadId =
   | "W1_structured_records"
   | "W2_single_string"
   | "W3_utf8_escapes_surrogates"
-  | "W4_sse_toolcall";
+  | "W4_sse_toolcall"
+  | "W5_schema_toolcall_stream"
+  | "W6_rfc6902_diff_apply_merge";
 
 export type BenchMode =
   | "mode_p"
   | "mode_g"
   | "mode_e"
   | "full_prefix_baseline"
-  | "batch_ceiling";
+  | "batch_ceiling"
+  | "schema_stream"
+  | "diff_apply_merge";
 
 export interface CellSpec {
   readonly sweep: string;
@@ -162,6 +181,61 @@ export function generateWorkload(
     return { bytes: out, innerJsonBytes: targetBytes };
   }
 
+  if (workload === "W5_schema_toolcall_stream") {
+    const kinds = ["patch", "create", "delete"] as const;
+    const prefix = enc.encode('{"tool":"batch_edit","version":2,"items":[');
+    const out = new Uint8Array(targetBytes);
+    out.set(prefix, 0);
+    let pos = prefix.length;
+    let idx = 0;
+    while (true) {
+      const lines = Number(rng.nextU64() % 5000n) + 1;
+      const kind = kinds[idx % kinds.length]!;
+      const recStr = `{"id":${idx},"path":"src/mod_${String(idx).padStart(5, "0")}.rs","lines":${lines},"kind":"${kind}"}`;
+      const recBytes = enc.encode(recStr);
+      const sep = idx > 0 ? 1 : 0;
+      if (pos + sep + recBytes.length + 2 > targetBytes) break;
+      if (sep === 1) {
+        out[pos] = 0x2c;
+        pos += 1;
+      }
+      out.set(recBytes, pos);
+      pos += recBytes.length;
+      idx += 1;
+    }
+    out.fill(0x20, pos, targetBytes - 2);
+    out[targetBytes - 2] = 0x5d;
+    out[targetBytes - 1] = 0x7d;
+    return { bytes: out, innerJsonBytes: targetBytes };
+  }
+
+  if (workload === "W6_rfc6902_diff_apply_merge") {
+    const prefix = enc.encode('{"meta":{"rev":1,"env":"prod"},"records":{');
+    const out = new Uint8Array(targetBytes);
+    out.set(prefix, 0);
+    let pos = prefix.length;
+    let idx = 0;
+    while (true) {
+      const v = Number(rng.nextU64() % 100_000n);
+      const flag = (idx & 1) === 0 ? "true" : "false";
+      const recStr = `"r${String(idx).padStart(5, "0")}":{"v":${v},"tag":"t_${String(idx % 32).padStart(2, "0")}","flag":${flag}}`;
+      const recBytes = enc.encode(recStr);
+      const sep = idx > 0 ? 1 : 0;
+      if (pos + sep + recBytes.length + 2 > targetBytes) break;
+      if (sep === 1) {
+        out[pos] = 0x2c;
+        pos += 1;
+      }
+      out.set(recBytes, pos);
+      pos += recBytes.length;
+      idx += 1;
+    }
+    out.fill(0x20, pos, targetBytes - 2);
+    out[targetBytes - 2] = 0x7d;
+    out[targetBytes - 1] = 0x7d;
+    return { bytes: out, innerJsonBytes: targetBytes };
+  }
+
   // W4_sse_toolcall
   const doneFrame = enc.encode("data: [DONE]\r\n\r\n");
   const envPrefix = enc.encode(
@@ -216,6 +290,49 @@ export function generateWorkload(
   return { bytes: out, innerJsonBytes: innerBytes };
 }
 
+const W5_SCHEMA_JSON =
+  '{"type":"object","properties":{"tool":{"type":"string","minLength":1,"maxLength":64},"version":{"type":"integer","minimum":1,"maximum":10},"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","minimum":0},"path":{"type":"string","minLength":1,"maxLength":128},"lines":{"type":"integer","minimum":0,"maximum":100000},"kind":{"type":"string","enum":["patch","create","delete"]}},"required":["id","path","lines","kind"],"additionalProperties":false}}},"required":["tool","version","items"],"additionalProperties":false}';
+
+function buildW6DocPairTs(fromBytes: Uint8Array): { fromDoc: JsonValue; toDoc: JsonValue } {
+  const p = new PartialJsonPatcher({
+    outputMode: "events-only",
+    stringEmitMode: { kind: "atomic" },
+    duplicateKeyPolicy: "reject-duplicate",
+    numberMode: "raw-lexeme",
+    retainDocumentTree: true,
+    limits: { maxEmittedBytes: Number.MAX_SAFE_INTEGER },
+  });
+  p.push(fromBytes);
+  const fromDoc = p.finish().document!.value;
+  const toDoc = cloneJsonValue(fromDoc) as JsonObject;
+  const meta = toDoc["meta"] as JsonObject;
+  defineOwnDataProperty(meta, "rev", new RawNumber("2"));
+  const records = toDoc["records"] as JsonObject;
+  const keys = sortedOwnDataKeys(records);
+  const toRemove: string[] = [];
+  for (let idx = 0; idx < keys.length; idx += 1) {
+    const k = keys[idx]!;
+    if (idx % 50 === 1) {
+      toRemove.push(k);
+    } else if (idx % 10 === 0) {
+      const rec = records[k] as JsonObject;
+      defineOwnDataProperty(rec, "v", new RawNumber(String(idx + 999_000)));
+    }
+  }
+  for (const k of toRemove) {
+    delete records[k];
+  }
+  const addCount = Math.max(1, Math.floor(keys.length / 50));
+  for (let a = 0; a < addCount; a += 1) {
+    const rec: JsonObject = {};
+    defineOwnDataProperty(rec, "flag", true);
+    defineOwnDataProperty(rec, "tag", "added");
+    defineOwnDataProperty(rec, "v", new RawNumber(String(a)));
+    defineOwnDataProperty(records, `z_add_${String(a).padStart(5, "0")}`, rec);
+  }
+  return { fromDoc, toDoc };
+}
+
 function divCeilBig(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }
@@ -229,6 +346,12 @@ export function estimateAnalyticalWork(spec: CellSpec): {
 
   if (spec.mode === "batch_ceiling") {
     return { workBytes: n, emittedBytes: n };
+  }
+  if (spec.mode === "schema_stream") {
+    return { workBytes: n * 3n, emittedBytes: n * 2n };
+  }
+  if (spec.mode === "diff_apply_merge") {
+    return { workBytes: n * 4n, emittedBytes: n };
   }
   if (spec.mode === "mode_p") {
     const est = n * 2n;
@@ -403,9 +526,15 @@ function waitUntilNotPaused(): void {
 
 const utf8DecoderBatch = new TextDecoder("utf-8", { fatal: true });
 
+interface PrebuiltEngineDataTs {
+  readonly w5Schema: SchemaSpec | null;
+  readonly w6Pair: { readonly fromDoc: JsonValue; readonly toDoc: JsonValue } | null;
+}
+
 function runOneIterationTs(
   spec: CellSpec,
   data: Uint8Array,
+  prebuilt: PrebuiltEngineDataTs,
   sinkBuf: Buffer,
 ): {
   wallNs: number;
@@ -521,6 +650,59 @@ function runOneIterationTs(
       filled += slice.length;
       opsOrEvents += parseFullPrefixBaselineTs(acc.subarray(0, filled));
     }
+  } else if (spec.mode === "schema_stream") {
+    const patcher = new SchemaToolCallPatcher(
+      prebuilt.w5Schema!,
+      {
+        outputMode: "events-only",
+        stringEmitMode: { kind: "every-chunk" },
+        duplicateKeyPolicy: "reject-duplicate",
+        numberMode: "raw-lexeme",
+        retainDocumentTree: false,
+        limits: { maxEmittedBytes: Number.MAX_SAFE_INTEGER },
+      },
+      { retainCompletedValues: false },
+    );
+    const flushLineToSink = (line: string): void => {
+      const need = Buffer.byteLength(line, "utf8");
+      const targetBuf = need <= sinkBuf.length ? sinkBuf : Buffer.allocUnsafe(need);
+      serializedBytes += targetBuf.write(line, 0, need, "utf8");
+    };
+    for (let pos = 0; pos < data.length; pos += c) {
+      const out = patcher.push(data.subarray(pos, Math.min(pos + c, data.length)));
+      opsOrEvents += out.schemaEvents.length;
+      const ts0 = process.hrtime.bigint();
+      for (let j = 0; j < out.schemaEvents.length; j += 1) {
+        flushLineToSink(`${serializeSchemaEvent(out.schemaEvents[j]!)}\n`);
+      }
+      serNsAcc += process.hrtime.bigint() - ts0;
+    }
+    const fin = patcher.finish();
+    opsOrEvents += fin.schemaEvents.length;
+    const ts0 = process.hrtime.bigint();
+    for (let j = 0; j < fin.schemaEvents.length; j += 1) {
+      flushLineToSink(`${serializeSchemaEvent(fin.schemaEvents[j]!)}\n`);
+    }
+    serNsAcc += process.hrtime.bigint() - ts0;
+  } else if (spec.mode === "diff_apply_merge") {
+    const { fromDoc, toDoc } = prebuilt.w6Pair!;
+    const ops = diffRfc6902(fromDoc, toDoc);
+    const patched = applyFullPatch(fromDoc, ops);
+    const mp = generateMergePatch(fromDoc, toDoc);
+    const merged = applyMergePatch(fromDoc, mp);
+    opsOrEvents = ops.length + 2;
+    const ts0 = process.hrtime.bigint();
+    const serOps = serializeFullPatchOps(ops);
+    const serMp = serializeCanonicalJson(mp);
+    const needA = Buffer.byteLength(serOps, "utf8");
+    const needB = Buffer.byteLength(serMp, "utf8");
+    const bufA = needA <= sinkBuf.length ? sinkBuf : Buffer.allocUnsafe(needA);
+    const bufB = needB <= sinkBuf.length ? sinkBuf : Buffer.allocUnsafe(needB);
+    serializedBytes = bufA.write(serOps, 0, needA, "utf8") + bufB.write(serMp, 0, needB, "utf8");
+    serNsAcc += process.hrtime.bigint() - ts0;
+    if (patched === undefined || merged === undefined) {
+      throw new Error("unreachable");
+    }
   } else {
     // batch_ceiling: native V8 JSON.parse (or single-shot SSE envelope parse)
     if (spec.workload === "W4_sse_toolcall") {
@@ -590,6 +772,10 @@ export function executeSingleCellInProcessTs(spec: CellSpec): CellResult {
 
   const vmrssBefore = readProcStatusBytes("VmRSS:");
   const { bytes: data, innerJsonBytes } = generateWorkload(spec.workload, spec.inputBytes);
+  const prebuilt: PrebuiltEngineDataTs = {
+    w5Schema: spec.mode === "schema_stream" ? SchemaSpec.fromJsonBytes(W5_SCHEMA_JSON) : null,
+    w6Pair: spec.mode === "diff_apply_merge" ? buildW6DocPairTs(data) : null,
+  };
   const sinkBuf = Buffer.allocUnsafe(131_072);
 
   const [warmups, timedRuns] =
@@ -608,20 +794,20 @@ export function executeSingleCellInProcessTs(spec: CellSpec): CellResult {
 
   waitUntilNotPaused();
   for (let i = 0; i < warmups; i += 1) {
-    runOneIterationTs(spec, data, sinkBuf);
+    runOneIterationTs(spec, data, prebuilt, sinkBuf);
   }
 
   while (wallSamples.length < timedRuns) {
     waitUntilNotPaused();
     const b = readGuardPauseState();
     if (b.paused) continue;
-    const res = runOneIterationTs(spec, data, sinkBuf);
+    const res = runOneIterationTs(spec, data, prebuilt, sinkBuf);
     const a = readGuardPauseState();
     if (a.paused || a.count !== b.count) {
       discardedPauses += 1;
       waitUntilNotPaused();
       for (let i = 0; i < warmups; i += 1) {
-        runOneIterationTs(spec, data, sinkBuf);
+        runOneIterationTs(spec, data, prebuilt, sinkBuf);
       }
       continue;
     }
@@ -712,6 +898,20 @@ export function buildSuiteCellsTs(suite: string): CellSpec[] | null {
       inputBytes: 1_048_576,
       chunkBytes: 1,
     });
+    cells.push({
+      sweep: "smoke",
+      workload: "W5_schema_toolcall_stream",
+      mode: "schema_stream",
+      inputBytes: 65_536,
+      chunkBytes: 512,
+    });
+    cells.push({
+      sweep: "smoke",
+      workload: "W6_rfc6902_diff_apply_merge",
+      mode: "diff_apply_merge",
+      inputBytes: 65_536,
+      chunkBytes: 65_536,
+    });
     return cells;
   }
 
@@ -756,6 +956,23 @@ export function buildSuiteCellsTs(suite: string): CellSpec[] | null {
           chunkBytes: c,
         });
       }
+    }
+
+    for (const nV02 of [16_384, 65_536, 262_144, 1_048_576]) {
+      cells.push({
+        sweep: "sweep_v02_engines",
+        workload: "W5_schema_toolcall_stream",
+        mode: "schema_stream",
+        inputBytes: nV02,
+        chunkBytes: 512,
+      });
+      cells.push({
+        sweep: "sweep_v02_engines",
+        workload: "W6_rfc6902_diff_apply_merge",
+        mode: "diff_apply_merge",
+        inputBytes: nV02,
+        chunkBytes: nV02,
+      });
     }
 
     return cells;
@@ -847,18 +1064,24 @@ function runBenchCliMain(): number {
 
   const slopes: Array<{ workload: string; mode: string; ols_log_log_slope: number }> = [];
   if (suite === "full") {
-    for (const wl of ["W1_structured_records", "W2_single_string"]) {
-      for (const mode of ["mode_p", "mode_g"]) {
-        const pts = results
-          .filter((r) => r.sweep === "sweep_a_linearity" && r.workload === wl && r.mode === mode && r.status === "ok")
-          .map((r): [number, number] => [r.input_stream_bytes, r.median_wall_ns]);
-        if (pts.length >= 2) {
-          slopes.push({
-            workload: wl,
-            mode,
-            ols_log_log_slope: Number(olsLogLogSlope(pts).toFixed(6)),
-          });
-        }
+    const slopeTargets: Array<[string, string, string]> = [
+      ["sweep_a_linearity", "W1_structured_records", "mode_p"],
+      ["sweep_a_linearity", "W1_structured_records", "mode_g"],
+      ["sweep_a_linearity", "W2_single_string", "mode_p"],
+      ["sweep_a_linearity", "W2_single_string", "mode_g"],
+      ["sweep_v02_engines", "W5_schema_toolcall_stream", "schema_stream"],
+      ["sweep_v02_engines", "W6_rfc6902_diff_apply_merge", "diff_apply_merge"],
+    ];
+    for (const [sw, wl, mode] of slopeTargets) {
+      const pts = results
+        .filter((r) => r.sweep === sw && r.workload === wl && r.mode === mode && r.status === "ok")
+        .map((r): [number, number] => [r.input_stream_bytes, r.median_wall_ns]);
+      if (pts.length >= 2) {
+        slopes.push({
+          workload: wl,
+          mode,
+          ols_log_log_slope: Number(olsLogLogSlope(pts).toFixed(6)),
+        });
       }
     }
   }

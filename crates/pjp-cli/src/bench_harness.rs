@@ -22,8 +22,12 @@ use std::time::{Duration, Instant};
 
 use partial_json_patch::value::write_json_escaped_str;
 use partial_json_patch::{
-    OutputMode, ParserConfig, ParserLimits, PartialJsonPatcher, ReplayLimits, SseEnvelopeConfig,
-    SseJsonPatcher, StreamEvent, StringEmitMode,
+    apply_full_patch, apply_merge_patch, diff_rfc6902, generate_merge_patch,
+    write_full_patch_ops_json, DiffOptions, DuplicateKeyPolicy, FullPatchLimits, JsonNumber,
+    JsonValue, MergePatchLimits, MergePatchNullPolicy, NumberMode, OutputMode, ParserConfig,
+    ParserLimits, PartialJsonPatcher, ReplayLimits, SchemaLimits, SchemaSpec,
+    SchemaToolCallPatcher, SchemaTrackerConfig, SseEnvelopeConfig, SseJsonPatcher, StreamEvent,
+    StringEmitMode,
 };
 
 pub const ANALYTICAL_BUDGET_BYTES: u128 = 268_435_456; // 256 MiB
@@ -35,6 +39,8 @@ pub enum WorkloadId {
     W2SingleString,
     W3Utf8EscapesSurrogates,
     W4SseToolcall,
+    W5SchemaToolcallStream,
+    W6Rfc6902DiffApplyMerge,
 }
 
 impl WorkloadId {
@@ -44,6 +50,8 @@ impl WorkloadId {
             Self::W2SingleString => "W2_single_string",
             Self::W3Utf8EscapesSurrogates => "W3_utf8_escapes_surrogates",
             Self::W4SseToolcall => "W4_sse_toolcall",
+            Self::W5SchemaToolcallStream => "W5_schema_toolcall_stream",
+            Self::W6Rfc6902DiffApplyMerge => "W6_rfc6902_diff_apply_merge",
         }
     }
 
@@ -53,6 +61,8 @@ impl WorkloadId {
             "W2_single_string" => Some(Self::W2SingleString),
             "W3_utf8_escapes_surrogates" => Some(Self::W3Utf8EscapesSurrogates),
             "W4_sse_toolcall" => Some(Self::W4SseToolcall),
+            "W5_schema_toolcall_stream" => Some(Self::W5SchemaToolcallStream),
+            "W6_rfc6902_diff_apply_merge" => Some(Self::W6Rfc6902DiffApplyMerge),
             _ => None,
         }
     }
@@ -65,6 +75,8 @@ pub enum BenchMode {
     ModeE,
     FullPrefixBaseline,
     BatchCeiling,
+    SchemaStream,
+    DiffApplyMerge,
 }
 
 impl BenchMode {
@@ -75,6 +87,8 @@ impl BenchMode {
             Self::ModeE => "mode_e",
             Self::FullPrefixBaseline => "full_prefix_baseline",
             Self::BatchCeiling => "batch_ceiling",
+            Self::SchemaStream => "schema_stream",
+            Self::DiffApplyMerge => "diff_apply_merge",
         }
     }
 
@@ -85,6 +99,8 @@ impl BenchMode {
             "mode_e" => Some(Self::ModeE),
             "full_prefix_baseline" => Some(Self::FullPrefixBaseline),
             "batch_ceiling" => Some(Self::BatchCeiling),
+            "schema_stream" => Some(Self::SchemaStream),
+            "diff_apply_merge" => Some(Self::DiffApplyMerge),
             _ => None,
         }
     }
@@ -361,7 +377,128 @@ pub fn generate_workload(workload: WorkloadId, target_bytes: usize) -> (Vec<u8>,
             assert_eq!(out.len(), target_bytes);
             (out, inner_bytes)
         }
+        WorkloadId::W5SchemaToolcallStream => {
+            let kinds = ["patch", "create", "delete"];
+            let mut out = Vec::with_capacity(target_bytes);
+            out.extend_from_slice(b"{\"tool\":\"batch_edit\",\"version\":2,\"items\":[");
+            let mut idx = 0usize;
+            loop {
+                let lines = (rng.next_u64() % 5000) + 1;
+                let kind = kinds[idx % kinds.len()];
+                let rec = format!(
+                    "{{\"id\":{idx},\"path\":\"src/mod_{idx:05}.rs\",\"lines\":{lines},\"kind\":\"{kind}\"}}"
+                );
+                let sep_len = usize::from(idx > 0);
+                // Reserve 2 bytes for closing `]}`
+                if out.len() + sep_len + rec.len() + 2 > target_bytes {
+                    break;
+                }
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(rec.as_bytes());
+                idx += 1;
+            }
+            while out.len() + 2 < target_bytes {
+                out.push(b' ');
+            }
+            out.extend_from_slice(b"]}");
+            assert_eq!(out.len(), target_bytes);
+            (out, target_bytes)
+        }
+        WorkloadId::W6Rfc6902DiffApplyMerge => {
+            let mut out = Vec::with_capacity(target_bytes);
+            out.extend_from_slice(b"{\"meta\":{\"rev\":1,\"env\":\"prod\"},\"records\":{");
+            let mut idx = 0usize;
+            loop {
+                let v = rng.next_u64() % 100_000;
+                let flag = (idx & 1) == 0;
+                let rec = format!(
+                    "\"r{idx:05}\":{{\"v\":{v},\"tag\":\"t_{:02}\",\"flag\":{flag}}}",
+                    idx % 32
+                );
+                let sep_len = usize::from(idx > 0);
+                // Reserve 2 bytes for closing `}}`
+                if out.len() + sep_len + rec.len() + 2 > target_bytes {
+                    break;
+                }
+                if idx > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(rec.as_bytes());
+                idx += 1;
+            }
+            while out.len() + 2 < target_bytes {
+                out.push(b' ');
+            }
+            out.extend_from_slice(b"}}");
+            assert_eq!(out.len(), target_bytes);
+            (out, target_bytes)
+        }
     }
+}
+
+const W5_SCHEMA_JSON: &[u8] = br#"{"type":"object","properties":{"tool":{"type":"string","minLength":1,"maxLength":64},"version":{"type":"integer","minimum":1,"maximum":10},"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer","minimum":0},"path":{"type":"string","minLength":1,"maxLength":128},"lines":{"type":"integer","minimum":0,"maximum":100000},"kind":{"type":"string","enum":["patch","create","delete"]}},"required":["id","path","lines","kind"],"additionalProperties":false}}},"required":["tool","version","items"],"additionalProperties":false}"#;
+
+fn build_w6_doc_pair(from_bytes: &[u8]) -> (JsonValue, JsonValue) {
+    let cfg = ParserConfig {
+        output_mode: OutputMode::EventsOnly,
+        string_emit_mode: StringEmitMode::Atomic,
+        duplicate_keys: DuplicateKeyPolicy::RejectDuplicate,
+        number_mode: NumberMode::RawLexeme,
+        retain_document_tree: true,
+        limits: ParserLimits {
+            max_emitted_bytes: u64::MAX,
+            ..ParserLimits::default()
+        },
+        ..ParserConfig::default()
+    };
+    let mut p = PartialJsonPatcher::new(cfg);
+    p.push(from_bytes).expect("valid W6 from JSON");
+    let (_, doc_opt) = p.finish().expect("valid W6 from finish");
+    let from_doc = doc_opt.expect("retained").into_value();
+    let mut to_doc = from_doc.clone();
+    if let JsonValue::Object(root_map) = &mut to_doc {
+        if let Some(JsonValue::Object(meta)) = root_map.get_mut("meta") {
+            meta.insert(
+                "rev".to_owned(),
+                JsonValue::Number(JsonNumber::Raw("2".into())),
+            );
+        }
+        if let Some(JsonValue::Object(records)) = root_map.get_mut("records") {
+            let keys: Vec<String> = records.keys().cloned().collect();
+            let mut to_remove = Vec::new();
+            for (idx, k) in keys.iter().enumerate() {
+                if idx % 50 == 1 {
+                    to_remove.push(k.clone());
+                } else if idx % 10 == 0 {
+                    if let Some(JsonValue::Object(rec)) = records.get_mut(k) {
+                        rec.insert(
+                            "v".to_owned(),
+                            JsonValue::Number(JsonNumber::Raw(
+                                (idx as u64 + 999_000).to_string().into(),
+                            )),
+                        );
+                    }
+                }
+            }
+            for k in to_remove {
+                records.remove(&k);
+            }
+            let add_count = (keys.len() / 50).max(1);
+            for a in 0..add_count {
+                let mut rec = std::collections::BTreeMap::new();
+                rec.insert("flag".to_owned(), JsonValue::Bool(true));
+                rec.insert("tag".to_owned(), JsonValue::String("added".to_owned()));
+                rec.insert(
+                    "v".to_owned(),
+                    JsonValue::Number(JsonNumber::Raw((a as u64).to_string().into())),
+                );
+                records.insert(format!("z_add_{a:05}"), JsonValue::Object(rec));
+            }
+        }
+    }
+    (from_doc, to_doc)
 }
 
 /// Computes deterministic preflight `(analytical_work_bytes, analytical_emitted_bytes)`
@@ -372,6 +509,8 @@ pub fn estimate_analytical_work(spec: &CellSpec) -> (u128, u128) {
 
     match spec.mode {
         BenchMode::BatchCeiling => (n, n),
+        BenchMode::SchemaStream => (n * 3, n * 2),
+        BenchMode::DiffApplyMerge => (n * 4, n),
         BenchMode::ModeP => {
             // Parser work + path-free event sink is strictly O(n)
             let est_events_wire = n * 2;
@@ -592,7 +731,17 @@ struct IterOutput {
     serialized_bytes: u64,
 }
 
-fn run_one_iteration(spec: &CellSpec, data: &[u8], sink_buf: &mut Vec<u8>) -> IterOutput {
+struct PrebuiltEngineData {
+    w5_schema: Option<SchemaSpec>,
+    w6_pair: Option<(JsonValue, JsonValue)>,
+}
+
+fn run_one_iteration(
+    spec: &CellSpec,
+    data: &[u8],
+    prebuilt: &PrebuiltEngineData,
+    sink_buf: &mut Vec<u8>,
+) -> IterOutput {
     let max_line = ReplayLimits::default().max_replay_line_bytes;
     let c = spec.chunk_bytes.max(1);
     let t_cpu_0 = read_thread_cpu_ns();
@@ -740,6 +889,81 @@ fn run_one_iteration(spec: &CellSpec, data: &[u8], sink_buf: &mut Vec<u8>) -> It
             }
             t0.elapsed().as_nanos() as u64
         }
+        BenchMode::SchemaStream => {
+            let schema = prebuilt
+                .w5_schema
+                .as_ref()
+                .expect("W5 schema precompiled")
+                .clone();
+            let parser_cfg = ParserConfig {
+                output_mode: OutputMode::EventsOnly,
+                string_emit_mode: StringEmitMode::EveryChunk,
+                duplicate_keys: DuplicateKeyPolicy::RejectDuplicate,
+                number_mode: NumberMode::RawLexeme,
+                retain_document_tree: false,
+                limits: ParserLimits {
+                    max_emitted_bytes: u64::MAX,
+                    ..ParserLimits::default()
+                },
+                ..ParserConfig::default()
+            };
+            let tracker_cfg = SchemaTrackerConfig {
+                retain_completed_values: false,
+                ..SchemaTrackerConfig::default()
+            };
+            let mut patcher =
+                SchemaToolCallPatcher::new(schema, parser_cfg, tracker_cfg).expect("valid cfg");
+            let mut ser_ns_acc = 0u64;
+            for chunk in data.chunks(c) {
+                let out = patcher.push(chunk).expect("valid W5 chunk");
+                ops_or_events += out.schema_events.len() as u64;
+                let ts0 = Instant::now();
+                for ev in &out.schema_events {
+                    sink_buf.clear();
+                    ev.write_canonical_json(sink_buf);
+                    sink_buf.push(b'\n');
+                    serialized_bytes += sink_buf.len() as u64;
+                }
+                ser_ns_acc += ts0.elapsed().as_nanos() as u64;
+            }
+            let fin = patcher.finish().expect("valid W5 finish");
+            ops_or_events += fin.schema_events.len() as u64;
+            let ts0 = Instant::now();
+            for ev in &fin.schema_events {
+                sink_buf.clear();
+                ev.write_canonical_json(sink_buf);
+                sink_buf.push(b'\n');
+                serialized_bytes += sink_buf.len() as u64;
+            }
+            ser_ns_acc += ts0.elapsed().as_nanos() as u64;
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            total_ns.saturating_sub(ser_ns_acc)
+        }
+        BenchMode::DiffApplyMerge => {
+            let (from_doc, to_doc) = prebuilt.w6_pair.as_ref().expect("W6 pair prebuilt");
+            let ops = diff_rfc6902(from_doc, to_doc, DiffOptions::default()).expect("W6 diff");
+            let patched =
+                apply_full_patch(from_doc, &ops, FullPatchLimits::default()).expect("W6 apply");
+            let mp = generate_merge_patch(
+                from_doc,
+                to_doc,
+                MergePatchLimits::default(),
+                MergePatchNullPolicy::RejectExplicitNull,
+            )
+            .expect("W6 merge gen");
+            let merged = apply_merge_patch(from_doc, &mp, MergePatchLimits::default())
+                .expect("W6 merge apply");
+            ops_or_events = (ops.len() as u64) + 2;
+            let ts0 = Instant::now();
+            sink_buf.clear();
+            write_full_patch_ops_json(&ops, sink_buf);
+            mp.write_canonical_json(sink_buf);
+            serialized_bytes = sink_buf.len() as u64;
+            let ser_ns = ts0.elapsed().as_nanos() as u64;
+            std::hint::black_box((patched.canonical_utf8_len(), merged.canonical_utf8_len()));
+            let total_ns = t0.elapsed().as_nanos() as u64;
+            total_ns.saturating_sub(ser_ns)
+        }
         BenchMode::BatchCeiling => {
             let cfg = ParserConfig {
                 output_mode: OutputMode::EventsOnly,
@@ -819,6 +1043,21 @@ pub fn execute_single_cell_in_process(spec: &CellSpec) -> CellResult {
 
     let vmrss_before = read_proc_status_kb_field("VmRSS:");
     let (data, inner_json_bytes) = generate_workload(spec.workload, spec.input_bytes);
+    let prebuilt = PrebuiltEngineData {
+        w5_schema: if spec.mode == BenchMode::SchemaStream {
+            Some(
+                SchemaSpec::from_json_bytes(W5_SCHEMA_JSON, SchemaLimits::default())
+                    .expect("W5 schema"),
+            )
+        } else {
+            None
+        },
+        w6_pair: if spec.mode == BenchMode::DiffApplyMerge {
+            Some(build_w6_doc_pair(&data))
+        } else {
+            None
+        },
+    };
     let mut sink_buf = Vec::with_capacity(65_536);
 
     let (warmups, timed_runs) = if spec.sweep == "smoke" {
@@ -838,7 +1077,7 @@ pub fn execute_single_cell_in_process(spec: &CellSpec) -> CellResult {
 
     wait_until_not_paused();
     for _ in 0..warmups {
-        let _ = run_one_iteration(spec, &data, &mut sink_buf);
+        let _ = run_one_iteration(spec, &data, &prebuilt, &mut sink_buf);
     }
 
     while wall_samples.len() < timed_runs {
@@ -847,14 +1086,14 @@ pub fn execute_single_cell_in_process(spec: &CellSpec) -> CellResult {
         if paused_b {
             continue;
         }
-        let res = run_one_iteration(spec, &data, &mut sink_buf);
+        let res = run_one_iteration(spec, &data, &prebuilt, &mut sink_buf);
         let (p_after, paused_a) = read_guard_pause_state();
         if paused_a || p_after != p_before {
             discarded_pauses += 1;
             wait_until_not_paused();
             // Repeat warmup after pause clears
             for _ in 0..warmups {
-                let _ = run_one_iteration(spec, &data, &mut sink_buf);
+                let _ = run_one_iteration(spec, &data, &prebuilt, &mut sink_buf);
             }
             continue;
         }
@@ -963,6 +1202,20 @@ pub fn build_suite_cells(suite: &str) -> Option<Vec<CellSpec>> {
                 input_bytes: 1_048_576,
                 chunk_bytes: 1,
             });
+            cells.push(CellSpec {
+                sweep: "smoke".to_owned(),
+                workload: WorkloadId::W5SchemaToolcallStream,
+                mode: BenchMode::SchemaStream,
+                input_bytes: 65_536,
+                chunk_bytes: 512,
+            });
+            cells.push(CellSpec {
+                sweep: "smoke".to_owned(),
+                workload: WorkloadId::W6Rfc6902DiffApplyMerge,
+                mode: BenchMode::DiffApplyMerge,
+                input_bytes: 65_536,
+                chunk_bytes: 65_536,
+            });
             Some(cells)
         }
         "full" => {
@@ -1042,6 +1295,24 @@ pub fn build_suite_cells(suite: &str) -> Option<Vec<CellSpec>> {
                         chunk_bytes: c,
                     });
                 }
+            }
+
+            // v0.2 engine scaling sweep across 16 KiB..1 MiB: W5 schema streaming & W6 diff/apply/merge
+            for &n_v02 in &[16_384usize, 65_536, 262_144, 1_048_576] {
+                cells.push(CellSpec {
+                    sweep: "sweep_v02_engines".to_owned(),
+                    workload: WorkloadId::W5SchemaToolcallStream,
+                    mode: BenchMode::SchemaStream,
+                    input_bytes: n_v02,
+                    chunk_bytes: 512,
+                });
+                cells.push(CellSpec {
+                    sweep: "sweep_v02_engines".to_owned(),
+                    workload: WorkloadId::W6Rfc6902DiffApplyMerge,
+                    mode: BenchMode::DiffApplyMerge,
+                    input_bytes: n_v02,
+                    chunk_bytes: n_v02,
+                });
             }
 
             Some(cells)
@@ -1187,8 +1458,13 @@ pub fn run_bench_cli(args: &[String]) -> u8 {
             .unwrap_or(&out.stdout)
             .to_vec();
 
-        if spec.sweep == "sweep_a_linearity"
-            && matches!(spec.mode, BenchMode::ModeP | BenchMode::ModeG)
+        if (spec.sweep == "sweep_a_linearity"
+            && matches!(spec.mode, BenchMode::ModeP | BenchMode::ModeG))
+            || (spec.sweep == "sweep_v02_engines"
+                && matches!(
+                    spec.mode,
+                    BenchMode::SchemaStream | BenchMode::DiffApplyMerge
+                ))
         {
             if let Ok(s) = std::str::from_utf8(&trimmed) {
                 if let Some(pos) = s.find("\"median_wall_ns\":") {
@@ -1210,19 +1486,24 @@ pub fn run_bench_cli(args: &[String]) -> u8 {
 
     let mut slopes_json = Vec::new();
     if suite == "full" {
-        for wl in ["W1_structured_records", "W2_single_string"] {
-            for mode in ["mode_p", "mode_g"] {
-                let pts: Vec<(f64, f64)> = sweep_a_medians
-                    .iter()
-                    .filter(|(w, m, _, _)| *w == wl && *m == mode)
-                    .map(|(_, _, n, t)| (*n, *t))
-                    .collect();
-                if pts.len() >= 2 {
-                    let slope = ols_log_log_slope(&pts);
-                    slopes_json.push(format!(
-                        "{{\"workload\":\"{wl}\",\"mode\":\"{mode}\",\"ols_log_log_slope\":{slope:.6}}}"
-                    ));
-                }
+        for (wl, mode) in [
+            ("W1_structured_records", "mode_p"),
+            ("W1_structured_records", "mode_g"),
+            ("W2_single_string", "mode_p"),
+            ("W2_single_string", "mode_g"),
+            ("W5_schema_toolcall_stream", "schema_stream"),
+            ("W6_rfc6902_diff_apply_merge", "diff_apply_merge"),
+        ] {
+            let pts: Vec<(f64, f64)> = sweep_a_medians
+                .iter()
+                .filter(|(w, m, _, _)| *w == wl && *m == mode)
+                .map(|(_, _, n, t)| (*n, *t))
+                .collect();
+            if pts.len() >= 2 {
+                let slope = ols_log_log_slope(&pts);
+                slopes_json.push(format!(
+                    "{{\"workload\":\"{wl}\",\"mode\":\"{mode}\",\"ols_log_log_slope\":{slope:.6}}}"
+                ));
             }
         }
     }

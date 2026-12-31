@@ -1,88 +1,123 @@
 # `partial-json-patch`
 
-Zero-runtime-dependency Rust workspace (`partial-json-patch` crate + `pjp` CLI) and TypeScript package (`partial-json-patch`) for incremental $\Theta(n + m)$ streaming partial-JSON parsing, deterministic RFC 6902 diff emission (`add` / `replace`), syntactic RFC 8259 prefix closure, and strict-UTF-8 Server-Sent Events (`text/event-stream`) extraction.
+Zero-runtime-dependency Rust workspace (`partial-json-patch` crate + `pjp` CLI, `v0.2.0`) and TypeScript package (`partial-json-patch`, `v0.2.0`) for incremental $\Theta(n + m)$ streaming partial-JSON parsing, deterministic RFC 6902 diff/patch execution (`add`, `remove`, `replace`, `move`, `copy`, `test`), RFC 7396 JSON Merge Patch, schema-guided tool-call field completion, syntactic RFC 8259 prefix closure, strict streaming UTF-8 / UTF-16 ingestion, and Server-Sent Events (`text/event-stream`) extraction.
 
 ![Measured Streaming Linearity and Chunk-Size Scaling](./assets/bench-sweeps.svg)
 
-## Core Guarantees & Capabilities
+![v0.2.0 Schema Streaming and RFC 6902/7396 Engine Scaling](./assets/bench-v02-engines.svg)
 
-- **Incremental $\Theta(n + m)$ byte-state automaton:** Consumes arbitrarily partitioned UTF-8 byte slices (`&[u8]` / `Uint8Array`, plus strict UTF-16 code-unit pair validation in TypeScript `pushText(string)`) without re-lexing prior prefixes from byte `0`. Preserves authored `U+FFFD` (`0xEF 0xBF 0xBD` and `\uFFFD`) verbatim while never inventing `U+FFFD` on ill-formed UTF-8 or unpaired UTF-16 surrogates.
-- **Selectable output channels (`OutputMode`):**
+## Core Guarantees & Capabilities (`v0.2.0`)
+
+- **Incremental $\Theta(n + m)$ byte & UTF-16 automaton:** Consumes arbitrarily partitioned UTF-8 byte slices (`&[u8]` / `Uint8Array`) and strict streaming UTF-16 code units (`PartialJsonPatcher::push_utf16`, `SseJsonPatcher::push_utf16`, and TypeScript `pushText(string)`) without re-lexing prior prefixes from byte `0`. Preserves authored `U+FFFD` (`0xEF 0xBF 0xBD` and `\uFFFD`) verbatim while never inventing `U+FFFD` on ill-formed UTF-8, pending BOM collisions, or unpaired UTF-16 surrogates.
+- **Selectable streaming output channels (`OutputMode`):**
   - `PatchesOnly` / `"patches-only"` (default): RFC 6902 JSON Patch batches starting from `null` (initial operation always `add` at root `""`), defaulting to `GeometricCoalesced { min_delta_bytes: 64 }` (prompt first nonempty string preview, $\le 4S$ total emitted value bytes per string leaf across any chunking, plus `EveryChunk`, `Atomic`, and caller-driven `flush_pending()` / `flushPending()`).
   - `EventsOnly` / `"events-only"`: Path-free typed `StreamEvent`s with monotonic per-occurrence `id` and `StringAppend { id, delta }` suffixes.
   - `PatchesAndEvents` / `"patches-and-events"`: Shared preflight wire-byte accounting across both channels.
-- **Compile-time & private-branded state separation:** On-demand `ProvisionalSnapshot` (`Pending` strictly distinct from `Value(null)`) is separated from `VerifiedDocument` (guarded by private tuple field in Rust and `#verifiedBrand` private class field in TypeScript, constructed solely by `finish()`). Raw numeric lexemes in TypeScript use `RawNumber` (`#lexeme` private class field), avoiding collision with user JSON objects such as `{"$rawNumber":"5"}`.
-- **Prototype-safe own-data-property traversal & checked RFC 6902 replay:** TypeScript tree construction, syntactic closure, and `applyPatchBatch` validate plain-object/array containers and own enumerable data descriptors at every path step and write properties via `Object.defineProperty`, failing closed on unowned `/__proto__/x`, `/constructor/prototype/x`, or `/toString/x` traversal. Array operations validate strict RFC 6901/6902 indices (`0`, `[1-9][0-9]*`, or `-` for terminal `add`), displace suffix slots via bounds-checked shifting capped by a finite per-session logical forward shift budget (`8,388,608` default, inclusive domain `0..=9,007,199,254,740,991`, no rollback refunds) without sparse arrays or panics, and leave target state unchanged on error. TypeScript `BatchLogReplayer.finish()` is terminal (`open` / `failed` / `closed`), relinquishing mutable ownership before returning results and rejecting later calls with `ReplayClosed`.
-- **Strict-UTF-8 SSE deframer (`SseJsonPatcher`):**
-  - **Mode A (`JsonPerEvent` / `jsonPerEvent`):** One complete JSON document per dispatched SSE `data:` event with monotone `doc_index` (`0, 1, ...`), per-event `CompletedSseDocument`, and independent per-document replay.
-  - **Mode B (`EnvelopePointer` / `envelopePointer`):** Single logical JSON stream assembled from string deltas at an RFC 6901 pointer, guarded *before* forwarding bytes by `discriminator_pointer` (`BindFirstScalar` or `Exact`) and singleton-array checks.
-  - **Application EOF policy:** Defaults to fail-closed `SseEofPolicy::StrictError` (stricter than browser `EventSource`); opt-in `DiscardIncompleteTail` drops unfinished valid-UTF-8 SSE tails while still failing closed (`InvalidUtf8`) on truncated multi-byte UTF-8 sequences.
+- **Full transactional RFC 6902 patching, linear-time bidirectional diff & RFC 7396 Merge Patch:**
+  - `FullPatchEngine` executes all 6 RFC 6902 operations (`add`, `remove`, `replace`, `move`, `copy`, `test`) transactionally with LIFO atomic rollback on error (including `TestFailed`), segment-wise `MoveIntoDescendant` rejection, O(1) non-root `move` byte/undo accounting, and non-refunded per-transaction `FullPatchLimits` (`max_tx_cloned_bytes`, `max_tx_cloned_nodes`, `max_tx_traversal_nodes`, and `ArrayShiftLimit` across insertions and removals) alongside deterministic `FullPatchStats` counters.
+  - `CanonicalDecimal` provides exact, overflow-free arbitrary-exponent decimal comparison (`cmp_canonical_decimal`, `is_mathematical_integer`) shared across RFC 6902 `test` equality (`json_rfc6902_equals`) and JSON Schema numeric bounds.
+  - `diff_rfc6902`, `diff_rfc6902_with_inverse`, `diff_rfc6902_with_stats`, `apply_merge_patch`, and `generate_merge_patch` use an iterative two-phase randomly keyed 128-bit structural digest pass with pair-memoized exact verification for linear-time scaling immune to crafted digest collisions, plus recursive `MergePatchNullPolicy::RejectExplicitNull` (default, exact round-trip) and `DropExplicitNull`.
+- **Schema-guided streaming tool-call validation & in-flight-aware default completion:**
+  - `SchemaSpec` iteratively compiles a bounded JSON Schema subset (`Any`, `Null`, `Boolean`, `Integer`, `Number`, `String`, `Array`, `Object`, `Const`, `Enum`, `AnyOf`) into a flat non-recursive arena while failing closed on unsupported validation/applicator keywords (`$ref`, `pattern`, `oneOf`, `allOf`, `not`, etc.) and ignoring pure metadata annotations (`$schema`, `$id`, `title`, `description`, `examples`, `$comment`, `readOnly`, `writeOnly`, `deprecated`).
+  - `SchemaStreamTracker` and `SchemaToolCallPatcher` (enforcing `DuplicateKeyPolicy::RejectDuplicate`) maintain de-duplicated `anyOf` candidate sets with child-to-parent branch provenance pruning bounded by `max_schema_nodes`, fixed-template locale-free diagnostics, and aggregate retained-value / in-flight memory caps (`max_tracked_value_bytes`, `max_total_retained_value_bytes`, `max_in_flight_value_bytes`).
+  - `complete_provisional_with_schema` uses live `InFlightState` so schema defaults are never injected over actively streaming fields or partial strings, and never for pruned `anyOf` branches.
+- **Compile-time & private-branded state separation and streaming `close_syntactic`:** On-demand `ProvisionalSnapshot` (`Pending` strictly distinct from `Value(null)`) is separated from `VerifiedDocument` (guarded by a private tuple field in Rust and `#verifiedBrand` in TypeScript, constructed solely by `finish()`). Streaming `close_syntactic_reader` / `close_syntactic` (and TypeScript `closeSyntactic`) close truncated prefixes in bounded memory while returning completed values on complete streams.
+- **Prototype-safe own-data-property traversal & strict-UTF-8 SSE deframer (`SseJsonPatcher`):** TypeScript container traversals use plain-object guards, own-data-property checks, `Object.defineProperty`, and deep cloning on insert/copy so `__proto__`, `constructor`, and `prototype` keys never pollute `Object.prototype`. `SseJsonPatcher` supports Mode A (`JsonPerEvent`) and Mode B (`EnvelopePointer`) with pre-forwarding discriminator and singleton-array guards and fail-closed `SseEofPolicy::StrictError` (plus opt-in `DiscardIncompleteTail`).
 
 ## Cost Model, Memory & Untrusted Stream Guidance
 
-- **Pointer & preflight output bounds:** Escaped ancestor RFC 6901 pointers contribute $B_{\text{ptr}} = \sum_j P_j$ bytes, which container depth alone does not bound. `ParserLimits` tracks escaped pointer length in *every* `OutputMode` (`max_pointer_bytes = 64 KiB` default) and checks cumulative compact UTF-8 JSON item wire bytes preflight before allocating (`max_emitted_bytes = 256 MiB` default, counting full item JSON including braces: `31` bytes fixed overhead for `add` and `35` bytes for `replace`; NDJSON batch envelopes are split on item boundaries to fit `max_replay_line_bytes = 32 MiB`).
-- **DOM retention & pathological tiny containers:** Retaining an in-memory value tree (`retain_document_tree: true` / `retainDocumentTree: true`) allocates per-container structures (`BTreeMap`/`Vec` in Rust; V8 JS objects/arrays in TypeScript). No universal `6–10x` heap upper bound holds across runtimes: pathological inputs with many tiny containers (such as `[{},{},...]`) incur substantially higher per-object allocator overhead than string-heavy documents, and measured process `VmHWM` reflects runtime/allocator high-water marks rather than analytical payload size. For untrusted or large streams that consume incremental patches or events, set **`retain_document_tree: false`** (`retainDocumentTree: false`, used by default in `pjp stream`), keeping parser state proportional to active ancestor depth, the current scalar buffer, and open-object key sets.
-- **On-demand snapshots, incremental replay cost model & finite caps:** `snapshot_provisional()` / `snapshotProvisional()` clones the active prefix in $\Theta(|D_{\text{prefix}}|)$ time and memory per call—invoke it on demand rather than per chunk. Convenience one-shot helpers (`apply_patch_ops*` / `applyPatchBatch`) copy their input document once to return an owned value. Reusing a single persistent `ReplayEngine` (or `BatchLogReplayer` for NDJSON batch logs) avoids a full copy of the accumulated document per batch; it still parses incoming NDJSON, decodes paths, looks up keys, validates and copies values, and may traverse a replaced or overwritten subtree to compute canonical byte length (linear in that subtree's serialized size). Array insertions separately displace suffix slots (`n - i`, capped per session across all child paths by `ArrayShiftLimit` / `ReplayLimits.maxArrayShifts` / `--max-array-shifts`, default `8,388,608`, domain `0..=9,007,199,254,740,991`), and transactional rollback may shift them back in reverse without refunding spent shifts. Direct `ReplayEngine.document` is a live borrowed view (not a detached snapshot): TypeScript callers must neither mutate it or its nested data nor assume cross-call reference stability (untrusted data means parsed JSON, not hostile same-realm code). Memory includes live and retained documents, input, new values, and the undo journal. Configured limits are finite policy knobs for individual cost components—there is no unconditional $O(\text{ops})$, CPU, wall-time, allocation-growth, or cross-session aggregate guarantee.
-- **Compatibility & migration (`0.2.0` target):** Enforcing a finite default array-shift budget (`8,388,608`), making TypeScript `BatchLogReplayer.finish()` terminal (`ReplayClosed`), and extending `ReplayError` / `ReplayErrorCode` (`MaxArrayShiftsExceeded`, `ReplayClosed`) target a `0.2.0` compatibility boundary (current manifests remain at `0.1.0` until a separate packaging release). Migration notes:
-  - Configure TypeScript log shift budgets under nested `new BatchLogReplayer({ limits: { maxArrayShifts: 100_000 } })` (top-level `maxArrayShifts` on `ReplayOptions` is rejected with `ReplayConfigError`); in Rust use `BatchLogReplayer::with_shift_limit(opts, ArrayShiftLimit::new(100_000)?)` or `BatchLogReplayer::replay_reader_with_shift_limit(...)`.
-  - Start a fresh `ReplayEngine` or `BatchLogReplayer` per independent workload (the session shift meter never resets across documents, root replacements, or sequences).
-  - Trusted workloads needing more forward array shifts can pass a larger finite budget up to `9,007,199,254,740,991` via `ArrayShiftLimit::new(...)`, `limits.maxArrayShifts`, or `pjp replay --max-array-shifts N`.
-- **Duplicate keys & surrogates:** Default `LastWins` compares decoded Unicode scalar keys (`"a"` == `"\u0061"`) and keeps the prior value in replay until its replacement is emitted. Security-sensitive consumers should configure `RejectDuplicate` + `RejectLoneSurrogates` and act only on `VerifiedDocument`.
+- **Pointer & preflight output bounds:** Escaped ancestor RFC 6901 pointers contribute $B_{\text{ptr}} = \sum_j P_j$ bytes, bounded in every `OutputMode` by `max_pointer_bytes` (`64 KiB` default). Cumulative compact UTF-8 JSON wire bytes are checked preflight before allocating (`max_emitted_bytes = 256 MiB` default; `31` bytes fixed overhead for `add` and `35` bytes for `replace`; NDJSON batches split on item boundaries to fit `max_replay_line_bytes = 32 MiB`).
+- **DOM retention:** For untrusted or large streams consuming incremental patches or events, set **`retain_document_tree: false`** (`retainDocumentTree: false`, default in `pjp stream`). Retaining an in-memory tree allocates per-container structures whose allocator overhead varies across runtimes.
+- **Replay & transactional patch limits:** `ReplayEngine` and `BatchLogReplayer` preserve the strict untrusted `add`/`replace` op whitelist and finite per-session `ArrayShiftLimit` (`8,388,608` default, domain `0..=9,007,199,254,740,991`, no rollback refunds). `FullPatchEngine` additionally bounds cumulative `copy` bytes (`max_tx_cloned_bytes`), copied nodes (`max_tx_cloned_nodes`), and subtree traversal visits (`max_tx_traversal_nodes`) per transaction without refunding charges on rollback.
+- **Iterative stack safety:** Every tree traversal (`PartialJsonPatcher`, `ReplayEngine`, `FullPatchEngine`, `diff_rfc6902`, `apply_merge_patch`, `generate_merge_patch`, `json_rfc6902_equals`, `SchemaSpec::from_json_value`, `complete_provisional_with_schema`, and `JsonValue` drop/clone/eq/serialization) is iterative with explicit heap worklists and verified at 2,000+ nesting depth without stack overflow.
+- **Duplicate keys & surrogates:** Security-sensitive consumers should configure `RejectDuplicate` + `RejectLoneSurrogates` and act only on `VerifiedDocument`. `SchemaToolCallPatcher` and `pjp stream --schema` enforce `RejectDuplicate` automatically.
 
 ## Measured Benchmark Summary
 
-> **Scope note:** These streaming parser benchmarks measure incremental parsing and emission (`PartialJsonPatcher`), not `ReplayEngine` / `BatchLogReplayer` replay costs.
+Recorded single-threaded on an AMD Ryzen 7 9700X (`Linux x86_64`, `rustc 1.100.1`, `Node.js v24.8.0`), seed `0x504A503632`, fresh subprocess per active cell for isolated `/proc/self/status` `VmHWM`, `256 MiB` preflight analytical byte-work cell cap:
 
-Recorded single-threaded on an AMD Ryzen 7 9700X (`Linux x86_64`, `rustc 1.100.1`, `Node.js v24.8.0`), seed `0x504A503632`, fresh subprocess per cell for isolated `/proc/self/status` `VmHWM`, `256 MiB` preflight analytical byte-work cell cap:
+- **Artifacts & SHA-256 Digests:**
+  - `benchmarks/bench-results-rust.json`: `64afa97e649c5f8db3e0ae88ae0093e98441c7ea65cee18b940f8f6c11ec0f8c`
+  - `benchmarks/bench-results-ts.json`: `7ce5ce5fbdf476efa291892a020bf933bb14c337ef8e4ec07256be4563282f3e`
+  - `assets/bench-sweeps.svg`: `2b9db23e472271609688970e2d62ccc92484c839435e96c0fbed8fec3803608b`
+  - `assets/bench-v02-engines.svg`: `02cf705b9cf6d42ff174a03b87e2591a742e9bc5ad78c1266a69cd80bc03d0bf`
 
-- **Artifacts:** `benchmarks/bench-results-rust.json` (SHA-256 `19cecf494f95ce80402a64be65623ded76c131c2314c6ed41f33dac77495444c`), `benchmarks/bench-results-ts.json` (SHA-256 `b100ae69cde536ae2c0fabfded2627303ee74d8e3d6ad05ba91a04cad79a7f5d`), `assets/bench-sweeps.svg` (SHA-256 `968a3100f08d8dd9f5aa310cf12802e6c75c72d78758b0e94ff078559a4688a4`).
-- **Sweep A Input-Size Linearity (`64 KiB..4 MiB`, `c = 512` B, target OLS log-log slope $\hat{\alpha} \le 1.10$):**
+### Streaming Parser Sweeps (`W1`–`W4`, `64 KiB..4 MiB`, `c = 512` B)
 
 | Runtime | Workload | `Mode P` (`EventsOnly`) Slope $\hat{\alpha}$ | `Mode G` (`GeometricCoalesced(64)` + NDJSON) Slope $\hat{\alpha}$ | `1 MiB` `Mode G` Median Wall (`c = 512` B) | `1 MiB` `Mode G` Process `VmHWM` (`ΔVmHWM`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Rust** | `W1_structured_records` | `0.996` | `0.997` | `30.11 ms` (`33.2 MiB/s`) | `4.0 MiB` (`+1.21 MiB`) |
-| **Rust** | `W2_single_string` | `1.001` | `1.037` | `8.45 ms` (`118.3 MiB/s`) | `9.7 MiB` (`+6.92 MiB`) |
-| **TypeScript** | `W1_structured_records` | `0.985` | `0.998` | `79.27 ms` (`12.6 MiB/s`) | `86.9 MiB` (`+32.96 MiB`) |
-| **TypeScript** | `W2_single_string` | `0.982` | `1.063` | `50.59 ms` (`19.8 MiB/s`) | `261.6 MiB` (`+208.17 MiB`) |
+| **Rust** | `W1_structured_records` | `1.060` | `1.052` | `69.11 ms` (`14.5 MiB/s`) | `4.2 MiB` (`+1.38 MiB`) |
+| **Rust** | `W2_single_string` | `0.850` | `0.887` | `17.05 ms` (`58.6 MiB/s`) | `10.0 MiB` (`+7.14 MiB`) |
+| **TypeScript** | `W1_structured_records` | `0.854` | `0.876` | `93.21 ms` (`10.7 MiB/s`) | `85.0 MiB` (`+29.68 MiB`) |
+| **TypeScript** | `W2_single_string` | `0.981` | `1.036` | `54.75 ms` (`18.3 MiB/s`) | `262.1 MiB` (`+206.82 MiB`) |
 
-- **Sweep B Adversary (`c = 1` B chunks):** At `c = 1` B on `1 MiB` `W2_single_string`, `Mode G` finishes in **`17.20 ms`** (Rust) and **`77.31 ms`** (TypeScript) by bounding emitted string bytes to $\le 4S$, whereas `Mode E` (`EveryChunk`) requires `549.8 GB` of analytical output (`> 256 MiB` preflight cap, emitted as `skipped_analytical_budget`). On bounded `16 KiB` `W1` at `c = 1` B, stateless full-prefix re-parsing already takes `61.70 ms` (Rust) and `67.23 ms` (TypeScript)—slower on `16 KiB` than `Mode G` on `1 MiB` (`64x` larger input) in Rust (`49.84 ms`).
+- **Sweep B Adversary (`c = 1` B chunks):** At `c = 1` B on `1 MiB` `W2_single_string`, `Mode G` finishes in **`24.51 ms`** (Rust) and **`79.68 ms`** (TypeScript) by bounding emitted string bytes to $\le 4S$, whereas `Mode E` (`EveryChunk`) requires `549.8 GB` of analytical output (`> 256 MiB` preflight cap, emitted as `skipped_analytical_budget`). On bounded `16 KiB` `W1` at `c = 1` B, stateless full-prefix re-parsing takes `56.75 ms` (Rust) and `82.41 ms` (TypeScript)—slower on `16 KiB` than `Mode G` on `1 MiB` (`64x` larger input) in Rust (`55.34 ms`).
+
+### `v0.2.0` Schema Streaming & RFC 6902/7396 Engine Scaling (`W5` & `W6`, `16 KiB..1 MiB`)
+
+| Runtime | Workload | Mode | OLS Log-Log Slope $\hat{\alpha}$ | `1 MiB` Median Wall | `1 MiB` Throughput | `1 MiB` Process `VmHWM` (`ΔVmHWM`) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **Rust** | `W5_schema_toolcall_stream` | `schema_stream` (`c = 512` B) | `0.909` | `76.38 ms` | `13.1 MiB/s` | `12.2 MiB` (`+9.31 MiB`) |
+| **Rust** | `W6_rfc6902_diff_apply_merge` | `diff_apply_merge` | `1.144` | `147.94 ms` | `6.8 MiB/s` | `101.1 MiB` (`+98.27 MiB`) |
+| **TypeScript** | `W5_schema_toolcall_stream` | `schema_stream` (`c = 512` B) | `0.947` | `209.11 ms` | `4.8 MiB/s` | `231.3 MiB` (`+175.82 MiB`) |
+| **TypeScript** | `W6_rfc6902_diff_apply_merge` | `diff_apply_merge` | `0.939` | `1225.22 ms` | `0.8 MiB/s` | `474.1 MiB` (`+418.92 MiB`) |
 
 ```bash
-# Reproduce full Sweep A + Sweep B measurements and regenerate the SVG plot:
+# Reproduce full Rust + TypeScript measurements and regenerate both SVG plates:
 cargo run --release --offline --locked -p pjp-cli -- bench --suite full --json-out benchmarks/bench-results-rust.json
 npm --prefix packages/partial-json-patch run bench:full -- --json-out ../../benchmarks/bench-results-ts.json
-python3 scripts/render_bench_svg.py
+python3 -I -B scripts/render_bench_svg.py
 ```
 
 ## Rust Library Usage
 
 ```rust
-use partial_json_patch::{ParserConfig, PartialJsonPatcher, ReplayEngine, ReplayLimits};
+use partial_json_patch::{
+    apply_full_patch, diff_rfc6902_with_inverse, DiffOptions, FullPatchLimits, ParserConfig,
+    PartialJsonPatcher, ReplayEngine, ReplayLimits, SchemaLimits, SchemaSpec,
+    SchemaToolCallPatcher,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Streaming partial-JSON parsing + bounded incremental replay:
     let mut patcher = PartialJsonPatcher::new(ParserConfig::default());
-    // Reuse a single ReplayEngine across streaming chunks to avoid per-batch whole-document copies
-    // (subject to finite per-session op, depth, byte, and array-shift limits):
     let mut replay = ReplayEngine::new(ReplayLimits::default());
-
     let out1 = patcher.push(b"{\"file\":\"a.rs\",\"note\":\"ok \xF0\x9F")?;
-    assert!(out1.patches.seq.is_some());
     replay.apply_ops(&out1.patches.ops)?;
-
     let out2 = patcher.push(b"\x98\x80\",\"lines\":42}")?;
     replay.apply_ops(&out2.patches.ops)?;
-
     let (final_batch, verified_doc) = patcher.finish()?;
     replay.apply_ops(&final_batch.ops)?;
-    assert!(final_batch.is_complete());
     assert_eq!(
         replay.document().to_canonical_json(),
-        "{\"file\":\"a.rs\",\"lines\":42,\"note\":\"ok 😀\"}"
+        verified_doc.as_ref().unwrap().to_canonical_json()
     );
-    assert_eq!(
-        verified_doc.unwrap().to_canonical_json(),
-        "{\"file\":\"a.rs\",\"lines\":42,\"note\":\"ok 😀\"}"
-    );
+
+    // 2. Linear-time bidirectional RFC 6902 diff + transactional apply:
+    let from_doc = verified_doc.unwrap().into_value();
+    let mut to_parser = PartialJsonPatcher::new(ParserConfig::default());
+    to_parser.push(b"{\"file\":\"a.rs\",\"lines\":99,\"note\":\"done\"}")?;
+    let (_, to_verified) = to_parser.finish()?;
+    let to_doc = to_verified.unwrap().into_value();
+    let bidir = diff_rfc6902_with_inverse(&from_doc, &to_doc, DiffOptions::default())?;
+    let forward_res = apply_full_patch(&from_doc, &bidir.forward, FullPatchLimits::default())?;
+    let inverse_res = apply_full_patch(&to_doc, &bidir.inverse, FullPatchLimits::default())?;
+    assert_eq!(forward_res.to_canonical_json(), to_doc.to_canonical_json());
+    assert_eq!(inverse_res.to_canonical_json(), from_doc.to_canonical_json());
+
+    // 3. Schema-guided streaming tool-call validation & in-flight-aware default completion:
+    let schema = SchemaSpec::from_json_bytes(
+        br#"{"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","default":10}},"required":["query","limit"],"additionalProperties":false}"#,
+        SchemaLimits::default(),
+    )?;
+    let mut tool = SchemaToolCallPatcher::with_defaults(schema);
+    tool.push(b"{\"query\":\"rust\",\"limit\":1")?;
+    // `/limit` is in-flight so default `10` is NOT injected over it:
+    let report = tool.snapshot_completed().unwrap()?;
+    assert!(report.filled_defaults.is_empty());
+    tool.push(b"5}")?;
+    let done = tool.finish()?;
+    assert_eq!(done.document.unwrap().to_canonical_json(), "{\"limit\":15,\"query\":\"rust\"}");
     Ok(())
 }
 ```
@@ -90,64 +125,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## TypeScript Library Usage
 
 ```ts
-import { PartialJsonPatcher, ReplayEngine, isVerifiedDocument } from "partial-json-patch";
+import {
+  PartialJsonPatcher,
+  ReplayEngine,
+  SchemaSpec,
+  SchemaToolCallPatcher,
+  applyFullPatch,
+  diffRfc6902WithInverse,
+  isVerifiedDocument,
+  serializeCanonicalJson,
+} from "partial-json-patch";
 
+// 1. Streaming UTF-8 / UTF-16 parse + bounded replay:
 const patcher = new PartialJsonPatcher({
   outputMode: "patches-only",
   stringEmitMode: { kind: "geometric-coalesced", minDeltaBytes: 64 },
 });
-
-// Reuse a single ReplayEngine across streaming chunks to avoid per-batch whole-document copies
-// (`replay.document` is a live borrowed view; subject to finite per-session caps):
 const replay = new ReplayEngine();
 for (const chunk of [
   new TextEncoder().encode('{"query":"stream '),
   new Uint8Array([0xf0, 0x9f]),
   new Uint8Array([0x98, 0x80, 0x22, 0x7d]),
 ]) {
-  const { patches } = patcher.push(chunk);
-  replay.applyOps(patches.ops);
+  replay.applyOps(patcher.push(chunk).patches.ops);
 }
-
 const { patches: doneBatch, document: verified } = patcher.finish();
 replay.applyOps(doneBatch.ops);
 console.assert(isVerifiedDocument(verified));
-console.assert(JSON.stringify(replay.document) === '{"query":"stream 😀"}');
+
+// 2. Bidirectional RFC 6902 diff + transactional apply:
+const bidir = diffRfc6902WithInverse(
+  { a: 1, items: [10, 20] },
+  { a: 2, items: [10, 30, 40] },
+  { emitTestGuards: true },
+);
+console.assert(
+  serializeCanonicalJson(applyFullPatch({ a: 1, items: [10, 20] }, bidir.forward)) ===
+    '{"a":2,"items":[10,30,40]}',
+);
+
+// 3. Schema-guided tool-call streaming:
+const spec = SchemaSpec.fromJsonBytes(
+  '{"type":"object","properties":{"q":{"type":"string","minLength":1},"limit":{"type":"integer","default":10}},"required":["q","limit"],"additionalProperties":false}',
+);
+const tool = new SchemaToolCallPatcher(spec);
+tool.pushText('{"q":"search","limit":25}');
+const finished = tool.finish();
+console.assert(finished.document?.toCanonicalJson() === '{"limit":25,"q":"search"}');
 ```
 
 ## CLI Usage (`pjp`)
 
+All `pjp` subcommands use fallible stderr/stdout writers (zero panics on broken pipes `EPIPE` or `/dev/full`) and bounded streaming line readers (`O(max_line_bytes)` memory).
+
 ```bash
 # 1. Stream chunked SSE JSON events (Mode A) or envelope fragments (Mode B) into bounded NDJSON batches:
 cargo run --offline --locked -p pjp-cli -- stream \
-  --input-format sse-events \
-  --chunk-size 4 \
+  --input-format sse-events --chunk-size 4 \
   fixtures/sse_envelopes/mode_a_two_scalars.sse > patches.ndjson
 
-printf 'data: {"id":0,"frag":"{\\"q\\":\\"ru"}\n\ndata: {"id":0,"frag":"st\\"}"}\n\ndata: [DONE]\n\n' | \
-  cargo run --offline --locked -p pjp-cli -- stream \
-    --input-format sse-envelope \
-    --sse-pointer /frag \
-    --sse-discriminator /id - > envelope_patches.ndjson
+# 2. Stream schema-guided typed SchemaEvents (defaults to RejectDuplicate & RawLexeme):
+cargo run --offline --locked -p pjp-cli -- stream \
+  --input-format sse-envelope --sse-preset openai \
+  --schema tool_schema.json fixtures/sse_envelopes/openai_single_tool.sse
 
-# 2. Safely replay untrusted NDJSON patch batches (add/replace whitelist, checked array
-#    indices, line/op/depth/doc-byte/array-shift caps, and terminal phase="complete" check):
+# 3. Replay untrusted NDJSON patch batches (add/replace whitelist + finite shift & byte caps):
 cargo run --offline --locked -p pjp-cli -- replay --max-array-shifts 8388608 patches.ndjson
-cargo run --offline --locked -p pjp-cli -- replay envelope_patches.ndjson
 
-# 3. Inspect syntactic RFC 8259 prefix closure (pending vs provisional vs complete):
+# 4. Generate RFC 6902 / bidirectional / RFC 7396 merge diffs (two-file or bounded --jsonl):
+cargo run --offline --locked -p pjp-cli -- diff from.json to.json > patch.json
+cargo run --offline --locked -p pjp-cli -- diff --inverse --emit-test-guards from.json to.json
+cargo run --offline --locked -p pjp-cli -- diff --merge-patch from.json to.json > merge.json
+cargo run --offline --locked -p pjp-cli -- diff --jsonl --max-line-bytes 65536 stream.jsonl
+
+# 5. Apply full RFC 6902 patches (atomic rollback on TestFailed + clone/traversal caps) or RFC 7396 merge patches:
+cargo run --offline --locked -p pjp-cli -- apply --patch patch.json --max-tx-cloned-bytes 1048576 from.json
+cargo run --offline --locked -p pjp-cli -- apply --merge-patch --patch merge.json from.json
+
+# 6. Validate raw JSON or bounded JSONL streams with optional JSON Schema:
+cargo run --offline --locked -p pjp-cli -- validate --schema tool_schema.json --jsonl records.jsonl
+
+# 7. Inspect syntactic RFC 8259 prefix closure in bounded memory:
 printf '{"partial":"val' | cargo run --offline --locked -p pjp-cli -- close -
 
-# 4. Run smoke benchmark suite (< 5 s):
+# 8. Run smoke benchmark suite:
 cargo run --release --offline --locked -p pjp-cli -- bench --suite smoke
 ```
 
-> **Note on `pjp replay`:** `pjp replay` verifies patch-log completeness (`"phase":"complete"` unless `--allow-provisional` is passed), monotone `doc_index`/`seq` framing, and bounded RFC 6902 replay validity; it does not prove that an arbitrary synthetic patch log originated from `pjp stream`.
+> **Note on `pjp replay`:** `pjp replay` verifies patch-log completeness (`"phase":"complete"` unless `--allow-provisional` is passed), monotone `doc_index`/`seq` framing, and bounded RFC 6902 `add`/`replace` replay validity; it does not prove that an arbitrary synthetic patch log originated from `pjp stream`.
 
 ## Offline Verification & Hygiene
 
 ```bash
-./scripts/verify.sh && ./scripts/check_hygiene.sh
+PJP_REQUIRE_MSRV=1 ./scripts/verify.sh && PJP_STRICT_TREE=1 ./scripts/check_hygiene.sh
 ```
 
 ## License

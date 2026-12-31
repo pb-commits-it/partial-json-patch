@@ -1,6 +1,6 @@
 {
   "name": "partial-json-patch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency streaming partial-JSON parser, RFC 6902 diff emitter, and strict SSE deframer",
   "license": "MIT",
   "type": "module",

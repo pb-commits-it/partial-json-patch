@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 668" width="1160" height="668" role="img" aria-labelledby="pjp-bench-title pjp-bench-desc">
   <title id="pjp-bench-title">partial-json-patch Measured Streaming Linearity and Chunk-Size Throughput</title>
-  <desc id="pjp-bench-desc">Measured single-thread CPU benchmarks on AMD Ryzen 7 9700X (Linux x86_64, rustc 1.100.1, Node v24.8.0) derived from SHA-256 19cecf494f95 (Rust) and b100ae69cde5 (TypeScript).</desc>
+  <desc id="pjp-bench-desc">Measured single-thread CPU benchmarks on AMD Ryzen 7 9700X (Linux x86_64, rustc 1.100.1, Node v24.8.0) derived from SHA-256 64afa97e649c (Rust) and 7ce5ce5fbdf4 (TypeScript).</desc>
   <style>
     .bg { fill: #EDEBE6; }
     .panel { fill: #F6F4EF; stroke: #1B1B22; stroke-width: 1; }
@@ -18,17 +18,17 @@
   <line x1="28" y1="74" x2="1132" y2="74" stroke="#1B1B22" stroke-width="1" />
   <text class="title" x="28" y="40">Incremental Streaming Parser &amp; RFC 6902 Diff Emission — Measured Scaling</text>
   <text class="subtitle" x="28" y="61">Single-thread CPU wall time (median with p25–p75 IQR whiskers; N=9 runs/cell, N=5 at c=1 B) · AMD Ryzen 7 9700X (Linux x86_64, rustc 1.100.1, Node v24.8.0)</text>
-  <text class="mono-muted" x="1132" y="38" text-anchor="end">RUST SHA256 19cecf494f95 · TS SHA256 b100ae69cde5</text>
+  <text class="mono-muted" x="1132" y="38" text-anchor="end">RUST SHA256 64afa97e649c · TS SHA256 7ce5ce5fbdf4</text>
   <text class="mono-muted" x="1132" y="57" text-anchor="end">PREFLIGHT CELL CAP 256 MiB · SEED 0x504A503632</text>
   <rect class="panel" x="48" y="108" width="505" height="430" />
   <text class="ptitle" x="64" y="132">A. Input-Size Linearity (Sweep A · W1 Structured Records · c = 512 B)</text>
-  <text class="mono-cyan" x="64" y="149">OLS log-log slope α̂: Rust Mode P=0.996, Mode G=0.997 · TS Mode G=0.998 (target ≤ 1.10)</text>
-  <line class="grid" x1="114" y1="464.3" x2="527" y2="464.3" />
-  <text class="mono-muted" x="106" y="467.8" text-anchor="end">1 ms</text>
-  <line class="grid" x1="114" y1="352.8" x2="527" y2="352.8" />
-  <text class="mono-muted" x="106" y="356.3" text-anchor="end">10 ms</text>
-  <line class="grid" x1="114" y1="241.3" x2="527" y2="241.3" />
-  <text class="mono-muted" x="106" y="244.8" text-anchor="end">100 ms</text>
+  <text class="mono-cyan" x="64" y="149">OLS log-log slope α̂: Rust Mode P=1.060, Mode G=1.052 · TS Mode G=0.876 (target ≤ 1.10)</text>
+  <line class="grid" x1="114" y1="479.3" x2="527" y2="479.3" />
+  <text class="mono-muted" x="106" y="482.8" text-anchor="end">1 ms</text>
+  <line class="grid" x1="114" y1="364.2" x2="527" y2="364.2" />
+  <text class="mono-muted" x="106" y="367.7" text-anchor="end">10 ms</text>
+  <line class="grid" x1="114" y1="249.1" x2="527" y2="249.1" />
+  <text class="mono-muted" x="106" y="252.6" text-anchor="end">100 ms</text>
   <line class="grid" x1="114.0" y1="160" x2="114.0" y2="490" />
   <text class="mono" x="114.0" y="508" text-anchor="middle">64 KiB</text>
   <line class="grid" x1="251.7" y1="160" x2="251.7" y2="490" />
@@ -40,87 +40,87 @@
   <line class="axis" x1="114" y1="490" x2="527" y2="490" />
   <line class="axis" x1="114" y1="160" x2="114" y2="490" />
   <text class="mono-muted" x="320.5" y="526" text-anchor="middle">Input Stream Size n (log10 scale)</text>
-  <line x1="114.0" y1="434.9" x2="114.0" y2="432.7" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="114.0" y1="434.9" x2="114.0" y2="431.9" stroke="#1F3FA8" stroke-width="1.3" />
   <line x1="110.5" y1="434.9" x2="117.5" y2="434.9" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="110.5" y1="432.7" x2="117.5" y2="432.7" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="251.7" y1="365.9" x2="251.7" y2="364.9" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="248.2" y1="365.9" x2="255.2" y2="365.9" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="248.2" y1="364.9" x2="255.2" y2="364.9" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="389.3" y1="299.0" x2="389.3" y2="298.8" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="385.8" y1="299.0" x2="392.8" y2="299.0" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="385.8" y1="298.8" x2="392.8" y2="298.8" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="527.0" y1="232.6" x2="527.0" y2="232.4" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="523.5" y1="232.6" x2="530.5" y2="232.6" stroke="#1F3FA8" stroke-width="1.1" />
-  <line x1="523.5" y1="232.4" x2="530.5" y2="232.4" stroke="#1F3FA8" stroke-width="1.1" />
-  <path d="M114.0,433.6 L251.7,365.0 L389.3,298.9 L527.0,232.5" fill="none" stroke="#1F3FA8" stroke-width="2.2" />
-  <circle cx="114.0" cy="433.6" r="3.8" fill="#1F3FA8" />
-  <circle cx="251.7" cy="365.0" r="3.8" fill="#1F3FA8" />
-  <circle cx="389.3" cy="298.9" r="3.8" fill="#1F3FA8" />
-  <circle cx="527.0" cy="232.5" r="3.8" fill="#1F3FA8" />
-  <line x1="114.0" y1="469.1" x2="114.0" y2="469.0" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="110.5" y1="469.1" x2="117.5" y2="469.1" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="110.5" y1="469.0" x2="117.5" y2="469.0" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="251.7" y1="402.7" x2="251.7" y2="402.6" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="248.2" y1="402.7" x2="255.2" y2="402.7" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="248.2" y1="402.6" x2="255.2" y2="402.6" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="389.3" y1="335.7" x2="389.3" y2="335.6" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="385.8" y1="335.7" x2="392.8" y2="335.7" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="385.8" y1="335.6" x2="392.8" y2="335.6" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="527.0" y1="268.5" x2="527.0" y2="268.5" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="523.5" y1="268.5" x2="530.5" y2="268.5" stroke="#3E4A59" stroke-width="1.1" />
-  <line x1="523.5" y1="268.5" x2="530.5" y2="268.5" stroke="#3E4A59" stroke-width="1.1" />
-  <path d="M114.0,469.1 L251.7,402.7 L389.3,335.7 L527.0,268.5" fill="none" stroke="#3E4A59" stroke-width="2.2" stroke-dasharray="5,3" />
-  <circle cx="114.0" cy="469.1" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="251.7" cy="402.7" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="389.3" cy="335.7" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="527.0" cy="268.5" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <line x1="114.0" y1="386.2" x2="114.0" y2="383.5" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="110.5" y1="386.2" x2="117.5" y2="386.2" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="110.5" y1="383.5" x2="117.5" y2="383.5" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="251.7" y1="320.9" x2="251.7" y2="320.1" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="248.2" y1="320.9" x2="255.2" y2="320.9" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="248.2" y1="320.1" x2="255.2" y2="320.1" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="389.3" y1="254.3" x2="389.3" y2="253.7" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="385.8" y1="254.3" x2="392.8" y2="254.3" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="385.8" y1="253.7" x2="392.8" y2="253.7" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="527.0" y1="184.8" x2="527.0" y2="184.3" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="523.5" y1="184.8" x2="530.5" y2="184.8" stroke="#3B62D9" stroke-width="1.1" />
-  <line x1="523.5" y1="184.3" x2="530.5" y2="184.3" stroke="#3B62D9" stroke-width="1.1" />
-  <path d="M114.0,385.9 L251.7,320.7 L389.3,254.2 L527.0,184.6" fill="none" stroke="#3B62D9" stroke-width="2.2" />
-  <rect x="110.5" y="382.4" width="7" height="7" fill="#3B62D9" />
-  <rect x="248.2" y="317.2" width="7" height="7" fill="#3B62D9" />
-  <rect x="385.8" y="250.7" width="7" height="7" fill="#3B62D9" />
-  <rect x="523.5" y="181.1" width="7" height="7" fill="#3B62D9" />
-  <line x1="114.0" y1="432.8" x2="114.0" y2="431.3" stroke="#D8432A" stroke-width="1.3" />
-  <line x1="110.5" y1="432.8" x2="117.5" y2="432.8" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="110.5" y1="431.3" x2="117.5" y2="431.3" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="251.7" y1="298.3" x2="251.7" y2="298.2" stroke="#D8432A" stroke-width="1.3" />
-  <line x1="248.2" y1="298.3" x2="255.2" y2="298.3" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="248.2" y1="298.2" x2="255.2" y2="298.2" stroke="#D8432A" stroke-width="1.1" />
-  <path d="M114.0,432.2 L251.7,298.3" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="3,2" />
-  <circle cx="114.0" cy="432.2" r="3.8" fill="#D8432A" />
-  <circle cx="251.7" cy="298.3" r="3.8" fill="#D8432A" />
-  <line x1="114.0" y1="426.3" x2="114.0" y2="425.9" stroke="#D8432A" stroke-width="1.3" />
-  <line x1="110.5" y1="426.3" x2="117.5" y2="426.3" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="110.5" y1="425.9" x2="117.5" y2="425.9" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="251.7" y1="292.3" x2="251.7" y2="292.1" stroke="#D8432A" stroke-width="1.3" />
-  <line x1="248.2" y1="292.3" x2="255.2" y2="292.3" stroke="#D8432A" stroke-width="1.1" />
-  <line x1="248.2" y1="292.1" x2="255.2" y2="292.1" stroke="#D8432A" stroke-width="1.1" />
-  <path d="M114.0,426.0 L251.7,292.2" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="6,3" />
-  <circle cx="114.0" cy="426.0" r="3.8" fill="#F6F4EF" stroke="#D8432A" stroke-width="2" />
-  <circle cx="251.7" cy="292.2" r="3.8" fill="#F6F4EF" stroke="#D8432A" stroke-width="2" />
-  <text class="mono-verm" x="259.7" y="292.3">Full-Prefix O(n²/c) → &gt;256 MiB cap at ≥1 MiB</text>
-  <text class="mono-cyan" x="519.0" y="247.5" text-anchor="end">Rust Mode G: 119.96 ms</text>
-  <text class="mono" x="519.0" y="176.6" text-anchor="end">TS Mode G: 322.01 ms</text>
+  <line x1="110.5" y1="431.9" x2="117.5" y2="431.9" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="251.7" y1="357.6" x2="251.7" y2="345.9" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="248.2" y1="357.6" x2="255.2" y2="357.6" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="248.2" y1="345.9" x2="255.2" y2="345.9" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="389.3" y1="270.6" x2="389.3" y2="262.7" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="385.8" y1="270.6" x2="392.8" y2="270.6" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="385.8" y1="262.7" x2="392.8" y2="262.7" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="527.0" y1="220.5" x2="527.0" y2="214.6" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="523.5" y1="220.5" x2="530.5" y2="220.5" stroke="#1F3FA8" stroke-width="1.1" />
+  <line x1="523.5" y1="214.6" x2="530.5" y2="214.6" stroke="#1F3FA8" stroke-width="1.1" />
+  <path d="M114.0,434.4 L251.7,353.9 L389.3,267.6 L527.0,220.3" fill="none" stroke="#1F3FA8" stroke-width="2.2" />
+  <circle cx="114.0" cy="434.4" r="3.8" fill="#1F3FA8" />
+  <circle cx="251.7" cy="353.9" r="3.8" fill="#1F3FA8" />
+  <circle cx="389.3" cy="267.6" r="3.8" fill="#1F3FA8" />
+  <circle cx="527.0" cy="220.3" r="3.8" fill="#1F3FA8" />
+  <line x1="114.0" y1="468.5" x2="114.0" y2="466.0" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="110.5" y1="468.5" x2="117.5" y2="468.5" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="110.5" y1="466.0" x2="117.5" y2="466.0" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="251.7" y1="374.1" x2="251.7" y2="373.0" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="248.2" y1="374.1" x2="255.2" y2="374.1" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="248.2" y1="373.0" x2="255.2" y2="373.0" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="389.3" y1="318.0" x2="389.3" y2="305.0" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="385.8" y1="318.0" x2="392.8" y2="318.0" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="385.8" y1="305.0" x2="392.8" y2="305.0" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="527.0" y1="252.2" x2="527.0" y2="235.8" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="523.5" y1="252.2" x2="530.5" y2="252.2" stroke="#3E4A59" stroke-width="1.1" />
+  <line x1="523.5" y1="235.8" x2="530.5" y2="235.8" stroke="#3E4A59" stroke-width="1.1" />
+  <path d="M114.0,466.7 L251.7,373.1 L389.3,308.5 L527.0,243.4" fill="none" stroke="#3E4A59" stroke-width="2.2" stroke-dasharray="5,3" />
+  <circle cx="114.0" cy="466.7" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="251.7" cy="373.1" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="389.3" cy="308.5" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="527.0" cy="243.4" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <line x1="114.0" y1="374.1" x2="114.0" y2="369.5" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="110.5" y1="374.1" x2="117.5" y2="374.1" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="110.5" y1="369.5" x2="117.5" y2="369.5" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="251.7" y1="303.8" x2="251.7" y2="296.0" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="248.2" y1="303.8" x2="255.2" y2="303.8" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="248.2" y1="296.0" x2="255.2" y2="296.0" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="389.3" y1="254.6" x2="389.3" y2="245.1" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="385.8" y1="254.6" x2="392.8" y2="254.6" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="385.8" y1="245.1" x2="392.8" y2="245.1" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="527.0" y1="187.7" x2="527.0" y2="185.0" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="523.5" y1="187.7" x2="530.5" y2="187.7" stroke="#3B62D9" stroke-width="1.1" />
+  <line x1="523.5" y1="185.0" x2="530.5" y2="185.0" stroke="#3B62D9" stroke-width="1.1" />
+  <path d="M114.0,373.1 L251.7,298.7 L389.3,252.7 L527.0,186.2" fill="none" stroke="#3B62D9" stroke-width="2.2" />
+  <rect x="110.5" y="369.6" width="7" height="7" fill="#3B62D9" />
+  <rect x="248.2" y="295.2" width="7" height="7" fill="#3B62D9" />
+  <rect x="385.8" y="249.2" width="7" height="7" fill="#3B62D9" />
+  <rect x="523.5" y="182.7" width="7" height="7" fill="#3B62D9" />
+  <line x1="114.0" y1="424.9" x2="114.0" y2="423.9" stroke="#D8432A" stroke-width="1.3" />
+  <line x1="110.5" y1="424.9" x2="117.5" y2="424.9" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="110.5" y1="423.9" x2="117.5" y2="423.9" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="251.7" y1="309.9" x2="251.7" y2="298.4" stroke="#D8432A" stroke-width="1.3" />
+  <line x1="248.2" y1="309.9" x2="255.2" y2="309.9" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="248.2" y1="298.4" x2="255.2" y2="298.4" stroke="#D8432A" stroke-width="1.1" />
+  <path d="M114.0,424.4 L251.7,307.1" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="3,2" />
+  <circle cx="114.0" cy="424.4" r="3.8" fill="#D8432A" />
+  <circle cx="251.7" cy="307.1" r="3.8" fill="#D8432A" />
+  <line x1="114.0" y1="405.3" x2="114.0" y2="404.0" stroke="#D8432A" stroke-width="1.3" />
+  <line x1="110.5" y1="405.3" x2="117.5" y2="405.3" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="110.5" y1="404.0" x2="117.5" y2="404.0" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="251.7" y1="291.5" x2="251.7" y2="277.8" stroke="#D8432A" stroke-width="1.3" />
+  <line x1="248.2" y1="291.5" x2="255.2" y2="291.5" stroke="#D8432A" stroke-width="1.1" />
+  <line x1="248.2" y1="277.8" x2="255.2" y2="277.8" stroke="#D8432A" stroke-width="1.1" />
+  <path d="M114.0,405.2 L251.7,288.9" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="6,3" />
+  <circle cx="114.0" cy="405.2" r="3.8" fill="#F6F4EF" stroke="#D8432A" stroke-width="2" />
+  <circle cx="251.7" cy="288.9" r="3.8" fill="#F6F4EF" stroke="#D8432A" stroke-width="2" />
+  <text class="mono-verm" x="259.7" y="301.1">Full-Prefix O(n²/c) → &gt;256 MiB cap at ≥1 MiB</text>
+  <text class="mono-cyan" x="519.0" y="235.3" text-anchor="end">Rust Mode G: 178.10 ms</text>
+  <text class="mono" x="519.0" y="178.2" text-anchor="end">TS Mode G: 352.36 ms</text>
   <rect class="panel" x="582" y="108" width="530" height="430" />
   <text class="ptitle" x="598" y="132">B. Chunk-Size Sweep at 1 MiB (Sweep B · W2 Single String · c = 1 B..64 KiB)</text>
   <text class="mono-muted" x="598" y="149">GeometricCoalesced(64) bounds value output ≤ 4S at c=1 B; EveryChunk hits O(S²/c)</text>
-  <line class="grid" x1="648" y1="386.3" x2="1086" y2="386.3" />
-  <text class="mono-muted" x="640" y="389.8" text-anchor="end">10 ms</text>
-  <line class="grid" x1="648" y1="279.6" x2="1086" y2="279.6" />
-  <text class="mono-muted" x="640" y="283.1" text-anchor="end">100 ms</text>
-  <line class="grid" x1="648" y1="172.8" x2="1086" y2="172.8" />
-  <text class="mono-muted" x="640" y="176.3" text-anchor="end">1000 ms</text>
+  <line class="grid" x1="648" y1="390.4" x2="1086" y2="390.4" />
+  <text class="mono-muted" x="640" y="393.9" text-anchor="end">10 ms</text>
+  <line class="grid" x1="648" y1="283.6" x2="1086" y2="283.6" />
+  <text class="mono-muted" x="640" y="287.1" text-anchor="end">100 ms</text>
+  <line class="grid" x1="648" y1="176.8" x2="1086" y2="176.8" />
+  <text class="mono-muted" x="640" y="180.3" text-anchor="end">1000 ms</text>
   <line class="grid" x1="648.0" y1="160" x2="648.0" y2="490" />
   <text class="mono" x="648.0" y="508" text-anchor="middle">1 B</text>
   <line class="grid" x1="730.1" y1="160" x2="730.1" y2="490" />
@@ -136,52 +136,52 @@
   <line class="axis" x1="648" y1="490" x2="1086" y2="490" />
   <line class="axis" x1="648" y1="160" x2="648" y2="490" />
   <text class="mono-muted" x="867.0" y="526" text-anchor="middle">Transport Chunk Size c at n = 1 MiB (log10 scale)</text>
-  <line x1="648.0" y1="361.4" x2="648.0" y2="360.8" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="730.1" y1="392.8" x2="730.1" y2="392.1" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="812.2" y1="393.8" x2="812.2" y2="393.3" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="894.4" y1="394.6" x2="894.4" y2="393.7" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="976.5" y1="393.9" x2="976.5" y2="393.7" stroke="#1F3FA8" stroke-width="1.3" />
-  <line x1="1086.0" y1="397.4" x2="1086.0" y2="396.7" stroke="#1F3FA8" stroke-width="1.3" />
-  <path d="M648.0,361.2 L730.1,392.1 L812.2,393.4 L894.4,394.1 L976.5,393.8 L1086.0,397.2" fill="none" stroke="#1F3FA8" stroke-width="2.2" />
-  <circle cx="648.0" cy="361.2" r="3.8" fill="#1F3FA8" />
-  <circle cx="730.1" cy="392.1" r="3.8" fill="#1F3FA8" />
-  <circle cx="812.2" cy="393.4" r="3.8" fill="#1F3FA8" />
-  <circle cx="894.4" cy="394.1" r="3.8" fill="#1F3FA8" />
-  <circle cx="976.5" cy="393.8" r="3.8" fill="#1F3FA8" />
-  <circle cx="1086.0" cy="397.2" r="3.8" fill="#1F3FA8" />
-  <line x1="648.0" y1="338.1" x2="648.0" y2="338.0" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="730.1" y1="398.8" x2="730.1" y2="398.6" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="812.2" y1="417.1" x2="812.2" y2="416.5" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="894.4" y1="421.5" x2="894.4" y2="421.1" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="976.5" y1="422.1" x2="976.5" y2="421.7" stroke="#3E4A59" stroke-width="1.3" />
-  <line x1="1086.0" y1="421.7" x2="1086.0" y2="421.4" stroke="#3E4A59" stroke-width="1.3" />
-  <path d="M648.0,338.0 L730.1,398.6 L812.2,416.7 L894.4,421.3 L976.5,421.9 L1086.0,421.6" fill="none" stroke="#3E4A59" stroke-width="2.2" stroke-dasharray="5,3" />
-  <circle cx="648.0" cy="338.0" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="730.1" cy="398.6" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="812.2" cy="416.7" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="894.4" cy="421.3" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="976.5" cy="421.9" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <circle cx="1086.0" cy="421.6" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
-  <line x1="648.0" y1="291.6" x2="648.0" y2="284.4" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="730.1" y1="311.1" x2="730.1" y2="304.0" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="812.2" y1="312.6" x2="812.2" y2="309.6" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="894.4" y1="312.9" x2="894.4" y2="308.3" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="976.5" y1="311.7" x2="976.5" y2="306.3" stroke="#3B62D9" stroke-width="1.3" />
-  <line x1="1086.0" y1="311.4" x2="1086.0" y2="305.8" stroke="#3B62D9" stroke-width="1.3" />
-  <path d="M648.0,291.5 L730.1,309.9 L812.2,312.3 L894.4,311.2 L976.5,308.7 L1086.0,310.2" fill="none" stroke="#3B62D9" stroke-width="2.2" />
-  <rect x="644.5" y="288.0" width="7" height="7" fill="#3B62D9" />
-  <rect x="726.6" y="306.4" width="7" height="7" fill="#3B62D9" />
-  <rect x="808.8" y="308.8" width="7" height="7" fill="#3B62D9" />
-  <rect x="890.9" y="307.7" width="7" height="7" fill="#3B62D9" />
-  <rect x="973.0" y="305.2" width="7" height="7" fill="#3B62D9" />
-  <rect x="1082.5" y="306.7" width="7" height="7" fill="#3B62D9" />
-  <line x1="976.5" y1="265.5" x2="976.5" y2="265.1" stroke="#D8432A" stroke-width="1.3" />
-  <line x1="1086.0" y1="372.7" x2="1086.0" y2="372.2" stroke="#D8432A" stroke-width="1.3" />
-  <path d="M976.5,265.5 L1086.0,372.4" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="3,2" />
-  <circle cx="976.5" cy="265.5" r="3.8" fill="#D8432A" />
-  <circle cx="1086.0" cy="372.4" r="3.8" fill="#D8432A" />
+  <line x1="648.0" y1="349.0" x2="648.0" y2="343.3" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="730.1" y1="368.7" x2="730.1" y2="359.4" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="812.2" y1="372.5" x2="812.2" y2="357.4" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="894.4" y1="366.0" x2="894.4" y2="362.4" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="976.5" y1="367.0" x2="976.5" y2="356.5" stroke="#1F3FA8" stroke-width="1.3" />
+  <line x1="1086.0" y1="392.8" x2="1086.0" y2="392.2" stroke="#1F3FA8" stroke-width="1.3" />
+  <path d="M648.0,348.8 L730.1,361.4 L812.2,369.9 L894.4,364.2 L976.5,360.5 L1086.0,392.7" fill="none" stroke="#1F3FA8" stroke-width="2.2" />
+  <circle cx="648.0" cy="348.8" r="3.8" fill="#1F3FA8" />
+  <circle cx="730.1" cy="361.4" r="3.8" fill="#1F3FA8" />
+  <circle cx="812.2" cy="369.9" r="3.8" fill="#1F3FA8" />
+  <circle cx="894.4" cy="364.2" r="3.8" fill="#1F3FA8" />
+  <circle cx="976.5" cy="360.5" r="3.8" fill="#1F3FA8" />
+  <circle cx="1086.0" cy="392.7" r="3.8" fill="#1F3FA8" />
+  <line x1="648.0" y1="326.1" x2="648.0" y2="318.9" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="730.1" y1="366.5" x2="730.1" y2="360.6" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="812.2" y1="391.1" x2="812.2" y2="389.5" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="894.4" y1="400.3" x2="894.4" y2="393.5" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="976.5" y1="395.6" x2="976.5" y2="382.0" stroke="#3E4A59" stroke-width="1.3" />
+  <line x1="1086.0" y1="415.1" x2="1086.0" y2="414.8" stroke="#3E4A59" stroke-width="1.3" />
+  <path d="M648.0,322.8 L730.1,362.1 L812.2,390.6 L894.4,393.8 L976.5,392.6 L1086.0,415.0" fill="none" stroke="#3E4A59" stroke-width="2.2" stroke-dasharray="5,3" />
+  <circle cx="648.0" cy="322.8" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="730.1" cy="362.1" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="812.2" cy="390.6" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="894.4" cy="393.8" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="976.5" cy="392.6" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <circle cx="1086.0" cy="415.0" r="3.8" fill="#F6F4EF" stroke="#3E4A59" stroke-width="2" />
+  <line x1="648.0" y1="294.8" x2="648.0" y2="289.3" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="730.1" y1="311.0" x2="730.1" y2="307.6" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="812.2" y1="313.4" x2="812.2" y2="308.5" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="894.4" y1="315.1" x2="894.4" y2="312.5" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="976.5" y1="312.8" x2="976.5" y2="309.4" stroke="#3B62D9" stroke-width="1.3" />
+  <line x1="1086.0" y1="313.4" x2="1086.0" y2="308.9" stroke="#3B62D9" stroke-width="1.3" />
+  <path d="M648.0,294.1 L730.1,309.3 L812.2,312.6 L894.4,314.3 L976.5,310.7 L1086.0,313.0" fill="none" stroke="#3B62D9" stroke-width="2.2" />
+  <rect x="644.5" y="290.6" width="7" height="7" fill="#3B62D9" />
+  <rect x="726.6" y="305.8" width="7" height="7" fill="#3B62D9" />
+  <rect x="808.8" y="309.1" width="7" height="7" fill="#3B62D9" />
+  <rect x="890.9" y="310.8" width="7" height="7" fill="#3B62D9" />
+  <rect x="973.0" y="307.2" width="7" height="7" fill="#3B62D9" />
+  <rect x="1082.5" y="309.5" width="7" height="7" fill="#3B62D9" />
+  <line x1="976.5" y1="262.5" x2="976.5" y2="249.7" stroke="#D8432A" stroke-width="1.3" />
+  <line x1="1086.0" y1="365.9" x2="1086.0" y2="357.3" stroke="#D8432A" stroke-width="1.3" />
+  <path d="M976.5,262.3 L1086.0,363.0" fill="none" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="3,2" />
+  <circle cx="976.5" cy="262.3" r="3.8" fill="#D8432A" />
+  <circle cx="1086.0" cy="363.0" r="3.8" fill="#D8432A" />
   <text class="mono-verm" x="656.0" y="180.0">Mode E (EveryChunk) skipped for c ≤ 512 B (&gt;256 MiB cap; c=1 B emits 549.8 GB)</text>
-  <line x1="972.5" y1="257.5" x2="718.0" y2="186.0" stroke="#D8432A" stroke-width="0.9" stroke-dasharray="2,2" />
+  <line x1="972.5" y1="254.3" x2="718.0" y2="186.0" stroke="#D8432A" stroke-width="0.9" stroke-dasharray="2,2" />
   <rect class="panel" x="48" y="564" width="1064" height="78" />
   <line x1="68" y1="584" x2="90" y2="584" stroke="#1F3FA8" stroke-width="2.2" />
   <circle cx="79" cy="584" r="3.5" fill="#1F3FA8" />
@@ -195,6 +195,6 @@
   <line x1="875" y1="584" x2="897" y2="584" stroke="#D8432A" stroke-width="2.2" stroke-dasharray="3,2" />
   <circle cx="886" cy="584" r="3.5" fill="#D8432A" />
   <text class="mono" x="904" y="587.5">Quadratic O(n²/c) Baseline / EveryChunk</text>
-  <text class="mono-muted" x="68" y="609">Reproduce (Rust + SVG): cargo run --release --offline --locked -p pjp-cli -- bench --suite full --json-out benchmarks/bench-results-rust.json &amp;&amp; python3 scripts/render_bench_svg.py</text>
+  <text class="mono-muted" x="68" y="609">Reproduce (Rust + SVGs): cargo run --release --offline --locked -p pjp-cli -- bench --suite full --json-out benchmarks/bench-results-rust.json &amp;&amp; python3 -I -B scripts/render_bench_svg.py</text>
   <text class="mono-muted" x="68" y="626">Reproduce (TypeScript): npm --prefix packages/partial-json-patch run bench:full -- --json-out ../../benchmarks/bench-results-ts.json</text>
 </svg>
