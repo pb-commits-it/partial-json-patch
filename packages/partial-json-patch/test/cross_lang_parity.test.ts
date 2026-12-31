@@ -12,11 +12,22 @@ import {
   ParseError,
   PartialJsonPatcher,
   PatchReplayError,
-  serializeCanonicalJson,
-  serializePatchBatchNdjson,
-  serializeStreamEvent,
+  SchemaSpec,
+  SchemaToolCallPatcher,
   SseEnvelopeConfig,
   SseJsonPatcher,
+  applyFullPatch,
+  applyMergePatch,
+  diffRfc6902,
+  diffRfc6902WithInverse,
+  generateMergePatch,
+  parseFullPatchJson,
+  serializeBidirectionalPatch,
+  serializeCanonicalJson,
+  serializeFullPatchOps,
+  serializePatchBatchNdjson,
+  serializeSchemaEvent,
+  serializeStreamEvent,
   writeBoundedNdjsonLines,
   type OutputMode,
   type PartialParserConfig,
@@ -525,5 +536,143 @@ describe("Scoped cross-language Rust <-> TypeScript byte-level NDJSON & error pa
     assert.equal(cliOv.stdout, "");
     assert.equal((JSON.parse(cliOv.stderr) as { error_code: string }).error_code, "InvalidArrayIndex");
     assert.deepEqual(tsOv, { ok: false, code: "InvalidArrayIndex", isLimit: false });
+  });
+
+  it("enforces live Rust CLI <-> TypeScript parity for diff, apply, validate, and stream --schema", () => {
+    const pjpBin = resolvePjpBinary();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pjp-v02-parity-"));
+
+    try {
+      const fromJson = '{"a":1,"arr":[10,20,30],"big":9007199254740993,"keep":"😀","rm":true}';
+      const toJson = '{"a":2,"added":{"k":"v"},"arr":[10,99,30,40],"big":9007199254740994,"keep":"😀"}';
+      const fromPath = path.join(tmpDir, "from.json");
+      const toPath = path.join(tmpDir, "to.json");
+      fs.writeFileSync(fromPath, fromJson, "utf8");
+      fs.writeFileSync(toPath, toJson, "utf8");
+
+      const parseRaw = (txt: string) => {
+        const p = new PartialJsonPatcher({
+          outputMode: "events-only",
+          duplicateKeyPolicy: "reject-duplicate",
+          numberMode: "raw-lexeme",
+          retainDocumentTree: true,
+        });
+        p.pushText(txt);
+        return p.finish().document!.value;
+      };
+      const fromDoc = parseRaw(fromJson);
+      const toDoc = parseRaw(toJson);
+
+      // 1. `pjp diff` <-> TS `diffRfc6902`
+      const cliDiff = spawnSync(pjpBin, ["diff", fromPath, toPath], { encoding: "utf8" });
+      assert.equal(cliDiff.status, 0, cliDiff.stderr);
+      const tsOps = diffRfc6902(fromDoc, toDoc);
+      assert.equal(cliDiff.stdout, `${serializeFullPatchOps(tsOps)}\n`);
+
+      // 2. `pjp diff --inverse --emit-test-guards` <-> TS `diffRfc6902WithInverse`
+      const cliInv = spawnSync(
+        pjpBin,
+        ["diff", "--inverse", "--emit-test-guards", fromPath, toPath],
+        { encoding: "utf8" },
+      );
+      assert.equal(cliInv.status, 0, cliInv.stderr);
+      const tsBidir = diffRfc6902WithInverse(fromDoc, toDoc, { emitTestGuards: true });
+      assert.equal(cliInv.stdout, `${serializeBidirectionalPatch(tsBidir)}\n`);
+
+      // 3. `pjp diff --merge-patch` <-> TS `generateMergePatch`
+      const cliMp = spawnSync(pjpBin, ["diff", "--merge-patch", fromPath, toPath], {
+        encoding: "utf8",
+      });
+      assert.equal(cliMp.status, 0, cliMp.stderr);
+      const tsMp = generateMergePatch(fromDoc, toDoc);
+      assert.equal(cliMp.stdout, `${serializeCanonicalJson(tsMp)}\n`);
+
+      // 4. `pjp apply` <-> TS `applyFullPatch`
+      const patchPath = path.join(tmpDir, "patch.json");
+      fs.writeFileSync(patchPath, cliDiff.stdout, "utf8");
+      const cliApply = spawnSync(pjpBin, ["apply", "--patch", patchPath, fromPath], {
+        encoding: "utf8",
+      });
+      assert.equal(cliApply.status, 0, cliApply.stderr);
+      const tsApplied = applyFullPatch(fromDoc, parseFullPatchJson(cliDiff.stdout));
+      assert.equal(cliApply.stdout, `${serializeCanonicalJson(tsApplied)}\n`);
+
+      // 5. `pjp apply --merge-patch` <-> TS `applyMergePatch`
+      const mpPath = path.join(tmpDir, "mp.json");
+      fs.writeFileSync(mpPath, cliMp.stdout, "utf8");
+      const cliMpApply = spawnSync(
+        pjpBin,
+        ["apply", "--merge-patch", "--patch", mpPath, fromPath],
+        { encoding: "utf8" },
+      );
+      assert.equal(cliMpApply.status, 0, cliMpApply.stderr);
+      const tsMpApplied = applyMergePatch(fromDoc, parseRaw(cliMp.stdout));
+      assert.equal(cliMpApply.stdout, `${serializeCanonicalJson(tsMpApplied)}\n`);
+
+      // 6. `pjp stream --schema` & `pjp validate --schema` <-> TS `SchemaToolCallPatcher`
+      const schemaJson =
+        '{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":32},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query","limit"],"additionalProperties":false}';
+      const schemaPath = path.join(tmpDir, "schema.json");
+      fs.writeFileSync(schemaPath, schemaJson, "utf8");
+
+      const callJson = '{"query":"hello 😀","limit":42}';
+      const callPath = path.join(tmpDir, "call.json");
+      fs.writeFileSync(callPath, callJson, "utf8");
+
+      const cliStreamSchema = spawnSync(
+        pjpBin,
+        ["stream", "--schema", schemaPath, "--string-mode", "every-chunk", "--chunk-size", "5", callPath],
+        { encoding: "utf8" },
+      );
+      assert.equal(cliStreamSchema.status, 0, cliStreamSchema.stderr);
+
+      const tsSpec = SchemaSpec.fromJsonBytes(schemaJson);
+      const tsPatcher = new SchemaToolCallPatcher(tsSpec, {
+        outputMode: "events-only",
+        stringEmitMode: { kind: "every-chunk" },
+        duplicateKeyPolicy: "reject-duplicate",
+        numberMode: "raw-lexeme",
+        retainDocumentTree: false,
+      });
+      const callBytes = Buffer.from(callJson, "utf8");
+      const tsEventLines: string[] = [];
+      for (let pos = 0; pos < callBytes.length; pos += 5) {
+        const out = tsPatcher.push(callBytes.subarray(pos, Math.min(pos + 5, callBytes.length)));
+        for (const ev of out.schemaEvents) {
+          tsEventLines.push(`${serializeSchemaEvent(ev)}\n`);
+        }
+      }
+      const fin = tsPatcher.finish();
+      for (const ev of fin.schemaEvents) {
+        tsEventLines.push(`${serializeSchemaEvent(ev)}\n`);
+      }
+      assert.equal(cliStreamSchema.stdout, tsEventLines.join(""));
+
+      // 7. `pjp validate --schema` valid + invalid check
+      const cliValOk = spawnSync(pjpBin, ["validate", "--schema", schemaPath, callPath], {
+        encoding: "utf8",
+      });
+      assert.equal(cliValOk.status, 0, cliValOk.stderr);
+      const parsedValOk = JSON.parse(cliValOk.stdout) as {
+        status: string;
+        bytes: number;
+        completed_pointers: string[];
+      };
+      assert.equal(parsedValOk.status, "ok");
+      assert.equal(parsedValOk.bytes, callBytes.length);
+      assert.deepEqual(parsedValOk.completed_pointers, ["", "/limit", "/query"]);
+
+      const cliValBad = spawnSync(pjpBin, ["validate", "--schema", schemaPath, "-"], {
+        input: '{"query":"ok","limit":999}',
+        encoding: "utf8",
+      });
+      assert.equal(cliValBad.status, 3);
+      assert.equal(
+        (JSON.parse(cliValBad.stderr) as { error_code: string }).error_code,
+        "NumberAboveMaximum",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

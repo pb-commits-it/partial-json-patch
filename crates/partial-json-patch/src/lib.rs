@@ -44,7 +44,7 @@ pub use patch::{
     ReplayConfigError, ReplayEngine, ReplayError, ReplayLimits, SplitBatchError, StreamEvent,
     ValueKind, ADD_WIRE_OVERHEAD_BYTES, REPLACE_WIRE_OVERHEAD_BYTES,
 };
-pub use replay::{BatchLogReplayer, ReplayOptions};
+pub use replay::{for_each_bounded_line, BatchLogReplayer, ReplayOptions};
 pub use rfc_patch::{
     apply_full_patch, apply_full_patch_with_shift_limit, apply_merge_patch, cmp_canonical_decimal,
     diff_rfc6902, diff_rfc6902_with_inverse, diff_rfc6902_with_inverse_and_stats,

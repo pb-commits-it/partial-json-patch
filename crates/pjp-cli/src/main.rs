@@ -2,9 +2,11 @@
 
 //! `pjp` Unix CLI: streaming partial-JSON patch emitter (`stream`), bounded
 //! untrusted NDJSON replayer (`replay`), syntactic prefix closer (`close`),
+//! RFC 6902/7396 `diff` and `apply`, streaming JSON/schema `validate`,
 //! and reproducible benchmark runner (`bench`).
 
 mod bench_harness;
+mod commands;
 
 use std::collections::HashMap;
 use std::env;
@@ -17,15 +19,20 @@ use partial_json_patch::{
     close_syntactic_reader, ArrayShiftLimit, BatchLogReplayer, DiscriminatorRule,
     DuplicateKeyPolicy, JsonValue, NumberMode, OutputMode, ParseError, ParserConfig, ParserLimits,
     PartialJsonPatcher, PatchBatch, ProvisionalRoot, ReplayError, ReplayLimits, ReplayOptions,
-    SplitBatchError, SseEnvelopeConfig, SseEofPolicy, SseJsonPatcher, StreamEvent, StringEmitMode,
-    SurrogatePolicy,
+    SchemaStreamTracker, SchemaTrackerConfig, SchemaValidationMode, SplitBatchError,
+    SseEnvelopeConfig, SseEofPolicy, SseJsonPatcher, StreamEvent, StringEmitMode, SurrogatePolicy,
 };
 
-const EXIT_OK: u8 = 0;
-const EXIT_USAGE: u8 = 2;
-const EXIT_SYNTAX_OR_PROTOCOL: u8 = 3;
-const EXIT_LIMIT: u8 = 4;
-const EXIT_INCOMPLETE_REPLAY: u8 = 5;
+use commands::{
+    cmd_apply, cmd_diff, cmd_validate, emit_schema_error_and_code, load_schema_file,
+    write_schema_events_ndjson, write_stderr_bytes, write_stderr_line,
+};
+
+pub(crate) const EXIT_OK: u8 = 0;
+pub(crate) const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_SYNTAX_OR_PROTOCOL: u8 = 3;
+pub(crate) const EXIT_LIMIT: u8 = 4;
+pub(crate) const EXIT_INCOMPLETE_REPLAY: u8 = 5;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -42,9 +49,12 @@ fn main() -> ExitCode {
         "stream" => cmd_stream(&args[1..]),
         "replay" => cmd_replay(&args[1..]),
         "close" => cmd_close(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
+        "apply" => cmd_apply(&args[1..]),
+        "validate" => cmd_validate(&args[1..]),
         "bench" => bench_harness::run_bench_cli(&args[1..]),
         _ => {
-            eprintln!("error: unknown subcommand {:?}", args[0]);
+            write_stderr_line(&format!("error: unknown subcommand {:?}", args[0]));
             print_usage();
             EXIT_USAGE
         }
@@ -52,33 +62,39 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn print_usage() {
-    eprintln!(
+pub(crate) fn print_usage() {
+    write_stderr_line(
         "Usage:\n  \
-         pjp stream [FLAGS] [FILE|-]\n  \
-         pjp replay [FLAGS] [FILE|-]\n  \
-         pjp close  [FLAGS] [FILE|-]\n  \
-         pjp bench  [--suite smoke|full] [--json-out FILE]\n\n\
-         Replay flags:\n  \
-         --allow-provisional      accept logs without a terminal complete batch\n  \
-         --max-line-bytes N       max NDJSON line bytes (default 33554432)\n  \
-         --max-ops N              max cumulative replay operations (default 1000000)\n  \
-         --max-depth N            max container depth (default 256)\n  \
-         --max-doc-bytes N        max cumulative canonical document bytes (default 134217728)\n  \
-         --max-array-shifts N     max logical forward array-shift slots per session\n                           \
-                                  (canonical ASCII integer 0..=9007199254740991, default 8388608)\n\n\
+         pjp stream   [FLAGS] [--schema FILE] [FILE|-]\n  \
+         pjp replay   [FLAGS] [FILE|-]\n  \
+         pjp close    [FLAGS] [FILE|-]\n  \
+         pjp diff     [FLAGS] [FROM_FILE TO_FILE | --jsonl [FILE|-]]\n  \
+         pjp apply    [FLAGS] --patch <PATCH_FILE|-> [DOC_FILE|-]\n  \
+         pjp validate [FLAGS] [--schema FILE] [--jsonl] [FILE|-]\n  \
+         pjp bench    [--suite smoke|full] [--json-out FILE]\n\n\
+         Replay / Apply flags:\n  \
+         --allow-provisional       accept replay logs without a terminal complete batch\n  \
+         --max-line-bytes N        max NDJSON/JSONL line bytes (default 33554432)\n  \
+         --max-ops N               max cumulative patch operations (default 1000000)\n  \
+         --max-depth N             max container depth (default 256)\n  \
+         --max-doc-bytes N         max cumulative canonical document bytes (default 134217728)\n  \
+         --max-array-shifts N      max logical array-shift slots per session\n                            \
+                                   (canonical ASCII integer 0..=9007199254740991, default 8388608)\n  \
+         --max-tx-cloned-bytes N   max cumulative copy-cloned bytes per apply transaction\n  \
+         --max-tx-cloned-nodes N   max cumulative copy-cloned nodes per apply transaction\n  \
+         --max-tx-traversal-nodes N max cumulative measured subtree nodes per apply transaction\n\n\
          Replay cost note:\n  \
          Persistent replay avoids whole-document clones per batch, but still parses\n  \
          NDJSON, decodes paths, looks up keys, validates and copies values, may traverse\n  \
          replaced or overwritten subtrees for byte accounting, and shifts displaced array\n  \
          suffix slots (capped by --max-array-shifts; not a CPU or wall-time guarantee).\n\n\
          Exit codes:\n  \
-         0 complete/valid   2 usage error   3 syntax/protocol/replay error\n  \
-         4 limit exceeded   5 incomplete replay log (without --allow-provisional)"
+         0 complete/valid   2 usage error   3 syntax/protocol/replay/test error\n  \
+         4 limit exceeded   5 incomplete replay log (without --allow-provisional)",
     );
 }
 
-fn open_input(path_opt: Option<&str>) -> Result<Box<dyn Read>, String> {
+pub(crate) fn open_input(path_opt: Option<&str>) -> Result<Box<dyn Read>, String> {
     match path_opt {
         None | Some("-") => Ok(Box::new(io::stdin())),
         Some(path) => {
@@ -93,8 +109,8 @@ fn open_input(path_opt: Option<&str>) -> Result<Box<dyn Read>, String> {
     }
 }
 
-fn emit_parse_error_and_code(err: &ParseError) -> u8 {
-    eprintln!("{}", err.to_diagnostic_json());
+pub(crate) fn emit_parse_error_and_code(err: &ParseError) -> u8 {
+    write_stderr_line(&err.to_diagnostic_json());
     if err.code.is_limit_error() {
         EXIT_LIMIT
     } else {
@@ -102,16 +118,16 @@ fn emit_parse_error_and_code(err: &ParseError) -> u8 {
     }
 }
 
-fn emit_split_error_and_code(err: &SplitBatchError) -> u8 {
+pub(crate) fn emit_split_error_and_code(err: &SplitBatchError) -> u8 {
     match err {
         SplitBatchError::SingleItemExceedsLineCap {
             item_and_frame_bytes,
             max_line_bytes,
         } => {
-            eprintln!(
+            write_stderr_line(&format!(
                 "{{\"error_code\":\"MaxLineBytesExceeded\",\"layer\":\"stream_framing\",\
                  \"item_bytes\":{item_and_frame_bytes},\"max_line_bytes\":{max_line_bytes}}}"
-            );
+            ));
         }
     }
     EXIT_LIMIT
@@ -140,8 +156,8 @@ fn emit_replay_error_and_code(err: &ReplayError) -> u8 {
     write_json_escaped_str(code_name, &mut diag);
     diag.extend_from_slice(b",\"layer\":\"replay\",\"detail\":");
     write_json_escaped_str(&err.to_string(), &mut diag);
-    diag.push(b'}');
-    eprintln!("{}", String::from_utf8_lossy(&diag));
+    diag.extend_from_slice(b"}\n");
+    write_stderr_bytes(&diag);
 
     if err.is_incomplete_stream() {
         EXIT_INCOMPLETE_REPLAY
@@ -159,26 +175,32 @@ enum StreamInputFormat {
     SseEnvelope,
 }
 
-fn parse_usize_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<usize, u8> {
+pub(crate) fn parse_usize_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<usize, u8> {
     if *idx + 1 >= args.len() {
-        eprintln!("error: missing value for {flag}");
+        write_stderr_line(&format!("error: missing value for {flag}"));
         return Err(EXIT_USAGE);
     }
     *idx += 1;
     args[*idx].parse::<usize>().map_err(|_| {
-        eprintln!("error: invalid integer for {flag}: {:?}", args[*idx]);
+        write_stderr_line(&format!(
+            "error: invalid integer for {flag}: {:?}",
+            args[*idx]
+        ));
         EXIT_USAGE
     })
 }
 
-fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, u8> {
+pub(crate) fn parse_u64_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u64, u8> {
     if *idx + 1 >= args.len() {
-        eprintln!("error: missing value for {flag}");
+        write_stderr_line(&format!("error: missing value for {flag}"));
         return Err(EXIT_USAGE);
     }
     *idx += 1;
     args[*idx].parse::<u64>().map_err(|_| {
-        eprintln!("error: invalid integer for {flag}: {:?}", args[*idx]);
+        write_stderr_line(&format!(
+            "error: invalid integer for {flag}: {:?}",
+            args[*idx]
+        ));
         EXIT_USAGE
     })
 }
@@ -194,6 +216,7 @@ fn write_events_ndjson<W: Write>(
         ev.write_canonical_json(&mut buf);
         buf.push(b'\n');
         if buf.len() > max_line_bytes {
+            let _ = writer.flush();
             return Err(emit_split_error_and_code(
                 &SplitBatchError::SingleItemExceedsLineCap {
                     item_and_frame_bytes: buf.len(),
@@ -219,30 +242,31 @@ fn write_batch_bounded<W: Write>(
     if let Err(split_err) =
         batch.write_bounded_ndjson_lines(max_line_bytes, seq_counter, &mut lines)
     {
+        let _ = writer.flush();
         return Err(emit_split_error_and_code(&split_err));
     }
     for line in lines {
         if let Err(e) = writer.write_all(&line) {
-            let _ = writeln!(io::stderr(), "error: output write failed: {e}");
+            write_stderr_line(&format!("error: output write failed: {e}"));
             return Err(EXIT_SYNTAX_OR_PROTOCOL);
         }
     }
     Ok(())
 }
 
-fn flush_output<W: Write>(writer: &mut W) -> u8 {
+pub(crate) fn flush_output<W: Write>(writer: &mut W) -> u8 {
     match writer.flush() {
         Ok(()) => EXIT_OK,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "error: output flush failed: {e}");
+            write_stderr_line(&format!("error: output flush failed: {e}"));
             EXIT_SYNTAX_OR_PROTOCOL
         }
     }
 }
 
-fn write_and_flush_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> u8 {
+pub(crate) fn write_and_flush_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> u8 {
     if let Err(e) = writer.write_all(bytes) {
-        let _ = writeln!(io::stderr(), "error: output write failed: {e}");
+        write_stderr_line(&format!("error: output write failed: {e}"));
         return EXIT_SYNTAX_OR_PROTOCOL;
     }
     flush_output(writer)
@@ -255,11 +279,26 @@ fn write_replayed_docs<W: Write>(writer: &mut W, docs: &[JsonValue]) -> u8 {
         doc.write_canonical_json(&mut line);
         line.push(b'\n');
         if let Err(e) = writer.write_all(&line) {
-            let _ = writeln!(io::stderr(), "error: output write failed: {e}");
+            write_stderr_line(&format!("error: output write failed: {e}"));
             return EXIT_SYNTAX_OR_PROTOCOL;
         }
     }
     flush_output(writer)
+}
+
+fn feed_schema_events<W: Write>(
+    tracker: &mut SchemaStreamTracker,
+    events: &[StreamEvent],
+    out: &mut W,
+    max_line_bytes: usize,
+) -> Result<(), u8> {
+    match tracker.ingest_events(events) {
+        Ok(schema_events) => write_schema_events_ndjson(out, &schema_events, max_line_bytes),
+        Err(err) => {
+            let _ = out.flush();
+            Err(emit_schema_error_and_code(&err))
+        }
+    }
 }
 
 fn cmd_stream(args: &[String]) -> u8 {
@@ -270,6 +309,10 @@ fn cmd_stream(args: &[String]) -> u8 {
     let mut sse_done: Option<Option<String>> = None;
     let mut sse_eof = SseEofPolicy::StrictError;
     let mut sse_singleton = true;
+    let mut schema_path: Option<String> = None;
+    let mut diagnostic_only = false;
+    let mut explicit_duplicate_keys: Option<DuplicateKeyPolicy> = None;
+    let mut explicit_number_mode: Option<NumberMode> = None;
 
     let mut cfg = ParserConfig {
         retain_document_tree: false,
@@ -284,7 +327,7 @@ fn cmd_stream(args: &[String]) -> u8 {
         let arg = args[i].as_str();
         let next_str = |idx: &mut usize, flag: &str| -> Result<String, u8> {
             if *idx + 1 >= args.len() {
-                eprintln!("error: missing value for {flag}");
+                write_stderr_line(&format!("error: missing value for {flag}"));
                 return Err(EXIT_USAGE);
             }
             *idx += 1;
@@ -296,6 +339,19 @@ fn cmd_stream(args: &[String]) -> u8 {
                 print_usage();
                 return EXIT_OK;
             }
+            "--schema" => {
+                if schema_path.is_some() {
+                    write_stderr_line("error: duplicate --schema flag");
+                    return EXIT_USAGE;
+                }
+                schema_path = match next_str(&mut i, arg) {
+                    Ok(v) => Some(v),
+                    Err(c) => return c,
+                };
+            }
+            "--diagnostic-only" => {
+                diagnostic_only = true;
+            }
             "--input-format" => {
                 let v = match next_str(&mut i, arg) {
                     Ok(v) => v,
@@ -306,7 +362,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                     "sse-events" | "sse-mode-a" => StreamInputFormat::SseEvents,
                     "sse-envelope" | "sse-mode-b" => StreamInputFormat::SseEnvelope,
                     _ => {
-                        eprintln!("error: invalid --input-format {v:?}");
+                        write_stderr_line(&format!("error: invalid --input-format {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
@@ -345,7 +401,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                     "strict" => SseEofPolicy::StrictError,
                     "discard-tail" => SseEofPolicy::DiscardIncompleteTail,
                     _ => {
-                        eprintln!("error: invalid --sse-eof {v:?}");
+                        write_stderr_line(&format!("error: invalid --sse-eof {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
@@ -363,7 +419,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                     "events" | "events-only" => OutputMode::EventsOnly,
                     "both" | "patches-and-events" => OutputMode::PatchesAndEvents,
                     _ => {
-                        eprintln!("error: invalid --output-mode {v:?}");
+                        write_stderr_line(&format!("error: invalid --output-mode {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
@@ -383,18 +439,18 @@ fn cmd_stream(args: &[String]) -> u8 {
                     };
                 } else if let Some(rest) = v.strip_prefix("geometric:") {
                     let Ok(delta) = rest.parse::<usize>() else {
-                        eprintln!("error: invalid geometric delta {rest:?}");
+                        write_stderr_line(&format!("error: invalid geometric delta {rest:?}"));
                         return EXIT_USAGE;
                     };
                     if delta == 0 {
-                        eprintln!("error: geometric min_delta_bytes must be >= 1");
+                        write_stderr_line("error: geometric min_delta_bytes must be >= 1");
                         return EXIT_USAGE;
                     }
                     cfg.string_emit_mode = StringEmitMode::GeometricCoalesced {
                         min_delta_bytes: delta,
                     };
                 } else {
-                    eprintln!("error: invalid --string-mode {v:?}");
+                    write_stderr_line(&format!("error: invalid --string-mode {v:?}"));
                     return EXIT_USAGE;
                 }
             }
@@ -403,29 +459,33 @@ fn cmd_stream(args: &[String]) -> u8 {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
-                cfg.number_mode = match v.as_str() {
+                let parsed = match v.as_str() {
                     "ieee754-int64" => NumberMode::Ieee754AndInt64,
                     "i-json-safe" => NumberMode::IJsonSafeInt,
                     "raw-lexeme" => NumberMode::RawLexeme,
                     _ => {
-                        eprintln!("error: invalid --number-mode {v:?}");
+                        write_stderr_line(&format!("error: invalid --number-mode {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
+                cfg.number_mode = parsed;
+                explicit_number_mode = Some(parsed);
             }
             "--duplicate-keys" => {
                 let v = match next_str(&mut i, arg) {
                     Ok(v) => v,
                     Err(c) => return c,
                 };
-                cfg.duplicate_keys = match v.as_str() {
+                let parsed = match v.as_str() {
                     "last-wins" => DuplicateKeyPolicy::LastWins,
                     "reject" => DuplicateKeyPolicy::RejectDuplicate,
                     _ => {
-                        eprintln!("error: invalid --duplicate-keys {v:?}");
+                        write_stderr_line(&format!("error: invalid --duplicate-keys {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
+                cfg.duplicate_keys = parsed;
+                explicit_duplicate_keys = Some(parsed);
             }
             "--surrogates" => {
                 let v = match next_str(&mut i, arg) {
@@ -436,7 +496,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                     "reject" => SurrogatePolicy::RejectLoneSurrogates,
                     "replace-fffd" => SurrogatePolicy::ReplaceWithFffd,
                     _ => {
-                        eprintln!("error: invalid --surrogates {v:?}");
+                        write_stderr_line(&format!("error: invalid --surrogates {v:?}"));
                         return EXIT_USAGE;
                     }
                 };
@@ -447,7 +507,7 @@ fn cmd_stream(args: &[String]) -> u8 {
             "--chunk-size" => {
                 chunk_size = match parse_usize_flag(args, &mut i, arg) {
                     Ok(0) => {
-                        eprintln!("error: --chunk-size must be >= 1");
+                        write_stderr_line("error: --chunk-size must be >= 1");
                         return EXIT_USAGE;
                     }
                     Ok(v) => v,
@@ -457,7 +517,7 @@ fn cmd_stream(args: &[String]) -> u8 {
             "--max-line-bytes" => {
                 max_line_bytes = match parse_usize_flag(args, &mut i, arg) {
                     Ok(0) => {
-                        eprintln!("error: --max-line-bytes must be >= 1");
+                        write_stderr_line("error: --max-line-bytes must be >= 1");
                         return EXIT_USAGE;
                     }
                     Ok(v) => v,
@@ -495,12 +555,12 @@ fn cmd_stream(args: &[String]) -> u8 {
                 };
             }
             _ if arg.starts_with("--") => {
-                eprintln!("error: unknown flag {arg:?}");
+                write_stderr_line(&format!("error: unknown flag {arg:?}"));
                 return EXIT_USAGE;
             }
             _ => {
                 if input_path.is_some() {
-                    eprintln!("error: multiple input files specified");
+                    write_stderr_line("error: multiple input files specified");
                     return EXIT_USAGE;
                 }
                 input_path = Some(arg.to_owned());
@@ -509,10 +569,42 @@ fn cmd_stream(args: &[String]) -> u8 {
         i += 1;
     }
 
+    // Validate `--schema` compatibility and load schema BEFORE opening input files.
+    let mut schema_tracker: Option<SchemaStreamTracker> = if let Some(s_path) =
+        schema_path.as_deref()
+    {
+        if explicit_duplicate_keys == Some(DuplicateKeyPolicy::LastWins) {
+            write_stderr_line(
+                "error: --schema requires duplicate key rejection and cannot be combined with --duplicate-keys last-wins",
+            );
+            return EXIT_USAGE;
+        }
+        cfg.duplicate_keys = DuplicateKeyPolicy::RejectDuplicate;
+        if explicit_number_mode.is_none() {
+            cfg.number_mode = NumberMode::RawLexeme;
+        }
+        cfg.output_mode = OutputMode::EventsOnly;
+        let spec = match load_schema_file(s_path) {
+            Ok(s) => s,
+            Err(c) => return c,
+        };
+        let tracker_cfg = SchemaTrackerConfig {
+            validation_mode: if diagnostic_only {
+                SchemaValidationMode::DiagnosticCollect
+            } else {
+                SchemaValidationMode::StrictFailClosed
+            },
+            ..SchemaTrackerConfig::default()
+        };
+        Some(SchemaStreamTracker::new(spec, tracker_cfg))
+    } else {
+        None
+    };
+
     let mut reader = match open_input(input_path.as_deref()) {
         Ok(r) => r,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
             return EXIT_USAGE;
         }
     };
@@ -529,28 +621,37 @@ fn cmd_stream(args: &[String]) -> u8 {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        eprintln!("error: read failed: {e}");
+                        write_stderr_line(&format!("error: read failed: {e}"));
                         return EXIT_SYNTAX_OR_PROTOCOL;
                     }
                 };
                 match patcher.push(&buf[..n]) {
                     Ok(res) => {
-                        if cfg.output_mode.emits_events() {
+                        if let Some(tracker) = schema_tracker.as_mut() {
                             if let Err(c) =
-                                write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                feed_schema_events(tracker, &res.events, &mut out, max_line_bytes)
                             {
                                 return c;
                             }
-                        }
-                        if cfg.output_mode.emits_patches() {
-                            if let Err(c) = write_batch_bounded(
-                                &mut out,
-                                &res.patches,
-                                max_line_bytes,
-                                &mut seq_by_doc,
-                            ) {
-                                return c;
+                        } else {
+                            if cfg.output_mode.emits_events() {
+                                if let Err(c) =
+                                    write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                {
+                                    return c;
+                                }
+                            }
+                            if cfg.output_mode.emits_patches() {
+                                if let Err(c) = write_batch_bounded(
+                                    &mut out,
+                                    &res.patches,
+                                    max_line_bytes,
+                                    &mut seq_by_doc,
+                                ) {
+                                    return c;
+                                }
                             }
                         }
                     }
@@ -563,19 +664,29 @@ fn cmd_stream(args: &[String]) -> u8 {
 
             match patcher.finish_with_events() {
                 Ok((fin_batch, fin_events, _)) => {
-                    if cfg.output_mode.emits_events() {
-                        if let Err(c) = write_events_ndjson(&mut out, &fin_events, max_line_bytes) {
+                    if let Some(tracker) = schema_tracker.as_mut() {
+                        if let Err(c) =
+                            feed_schema_events(tracker, &fin_events, &mut out, max_line_bytes)
+                        {
                             return c;
                         }
-                    }
-                    if cfg.output_mode.emits_patches() {
-                        if let Err(c) = write_batch_bounded(
-                            &mut out,
-                            &fin_batch,
-                            max_line_bytes,
-                            &mut seq_by_doc,
-                        ) {
-                            return c;
+                    } else {
+                        if cfg.output_mode.emits_events() {
+                            if let Err(c) =
+                                write_events_ndjson(&mut out, &fin_events, max_line_bytes)
+                            {
+                                return c;
+                            }
+                        }
+                        if cfg.output_mode.emits_patches() {
+                            if let Err(c) = write_batch_bounded(
+                                &mut out,
+                                &fin_batch,
+                                max_line_bytes,
+                                &mut seq_by_doc,
+                            ) {
+                                return c;
+                            }
                         }
                     }
                     flush_output(&mut out)
@@ -594,29 +705,38 @@ fn cmd_stream(args: &[String]) -> u8 {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        eprintln!("error: read failed: {e}");
+                        write_stderr_line(&format!("error: read failed: {e}"));
                         return EXIT_SYNTAX_OR_PROTOCOL;
                     }
                 };
                 match sse.push(&buf[..n]) {
                     Ok(res) => {
-                        if cfg.output_mode.emits_events() {
+                        if let Some(tracker) = schema_tracker.as_mut() {
                             if let Err(c) =
-                                write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                feed_schema_events(tracker, &res.events, &mut out, max_line_bytes)
                             {
                                 return c;
                             }
-                        }
-                        if cfg.output_mode.emits_patches() {
-                            for b in &res.batches {
-                                if let Err(c) = write_batch_bounded(
-                                    &mut out,
-                                    b,
-                                    max_line_bytes,
-                                    &mut seq_by_doc,
-                                ) {
+                        } else {
+                            if cfg.output_mode.emits_events() {
+                                if let Err(c) =
+                                    write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                {
                                     return c;
+                                }
+                            }
+                            if cfg.output_mode.emits_patches() {
+                                for b in &res.batches {
+                                    if let Err(c) = write_batch_bounded(
+                                        &mut out,
+                                        b,
+                                        max_line_bytes,
+                                        &mut seq_by_doc,
+                                    ) {
+                                        return c;
+                                    }
                                 }
                             }
                         }
@@ -629,8 +749,14 @@ fn cmd_stream(args: &[String]) -> u8 {
             }
 
             match sse.finish_with_events() {
-                Ok(_) => {
-                    // In Mode A, every dispatched event already emitted its own complete batch!
+                Ok((_, fin_events, _)) => {
+                    if let Some(tracker) = schema_tracker.as_mut() {
+                        if let Err(c) =
+                            feed_schema_events(tracker, &fin_events, &mut out, max_line_bytes)
+                        {
+                            return c;
+                        }
+                    }
                     flush_output(&mut out)
                 }
                 Err(err) => {
@@ -645,7 +771,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                     "openai" => SseEnvelopeConfig::openai_tool_calls(),
                     "anthropic" => SseEnvelopeConfig::anthropic_content_block(),
                     _ => {
-                        eprintln!("error: unknown --sse-preset {preset:?}");
+                        write_stderr_line(&format!("error: unknown --sse-preset {preset:?}"));
                         return EXIT_USAGE;
                     }
                 }
@@ -653,12 +779,12 @@ fn cmd_stream(args: &[String]) -> u8 {
                 match SseEnvelopeConfig::new(ptr) {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("error: invalid --sse-pointer: {e}");
+                        write_stderr_line(&format!("error: invalid --sse-pointer: {e}"));
                         return EXIT_USAGE;
                     }
                 }
             } else {
-                eprintln!("error: sse-envelope requires --sse-pointer or --sse-preset");
+                write_stderr_line("error: sse-envelope requires --sse-pointer or --sse-preset");
                 return EXIT_USAGE;
             };
 
@@ -668,7 +794,7 @@ fn cmd_stream(args: &[String]) -> u8 {
                 {
                     Ok(c) => c,
                     Err(e) => {
-                        eprintln!("error: invalid --sse-discriminator: {e}");
+                        write_stderr_line(&format!("error: invalid --sse-discriminator: {e}"));
                         return EXIT_USAGE;
                     }
                 };
@@ -685,29 +811,38 @@ fn cmd_stream(args: &[String]) -> u8 {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        eprintln!("error: read failed: {e}");
+                        write_stderr_line(&format!("error: read failed: {e}"));
                         return EXIT_SYNTAX_OR_PROTOCOL;
                     }
                 };
                 match sse.push(&buf[..n]) {
                     Ok(res) => {
-                        if cfg.output_mode.emits_events() {
+                        if let Some(tracker) = schema_tracker.as_mut() {
                             if let Err(c) =
-                                write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                feed_schema_events(tracker, &res.events, &mut out, max_line_bytes)
                             {
                                 return c;
                             }
-                        }
-                        if cfg.output_mode.emits_patches() {
-                            for b in &res.batches {
-                                if let Err(c) = write_batch_bounded(
-                                    &mut out,
-                                    b,
-                                    max_line_bytes,
-                                    &mut seq_by_doc,
-                                ) {
+                        } else {
+                            if cfg.output_mode.emits_events() {
+                                if let Err(c) =
+                                    write_events_ndjson(&mut out, &res.events, max_line_bytes)
+                                {
                                     return c;
+                                }
+                            }
+                            if cfg.output_mode.emits_patches() {
+                                for b in &res.batches {
+                                    if let Err(c) = write_batch_bounded(
+                                        &mut out,
+                                        b,
+                                        max_line_bytes,
+                                        &mut seq_by_doc,
+                                    ) {
+                                        return c;
+                                    }
                                 }
                             }
                         }
@@ -721,19 +856,29 @@ fn cmd_stream(args: &[String]) -> u8 {
 
             match sse.finish_with_events() {
                 Ok((fin_batch, fin_events, _)) => {
-                    if cfg.output_mode.emits_events() {
-                        if let Err(c) = write_events_ndjson(&mut out, &fin_events, max_line_bytes) {
+                    if let Some(tracker) = schema_tracker.as_mut() {
+                        if let Err(c) =
+                            feed_schema_events(tracker, &fin_events, &mut out, max_line_bytes)
+                        {
                             return c;
                         }
-                    }
-                    if cfg.output_mode.emits_patches() {
-                        if let Err(c) = write_batch_bounded(
-                            &mut out,
-                            &fin_batch,
-                            max_line_bytes,
-                            &mut seq_by_doc,
-                        ) {
-                            return c;
+                    } else {
+                        if cfg.output_mode.emits_events() {
+                            if let Err(c) =
+                                write_events_ndjson(&mut out, &fin_events, max_line_bytes)
+                            {
+                                return c;
+                            }
+                        }
+                        if cfg.output_mode.emits_patches() {
+                            if let Err(c) = write_batch_bounded(
+                                &mut out,
+                                &fin_batch,
+                                max_line_bytes,
+                                &mut seq_by_doc,
+                            ) {
+                                return c;
+                            }
                         }
                     }
                     flush_output(&mut out)
@@ -747,7 +892,7 @@ fn cmd_stream(args: &[String]) -> u8 {
     }
 }
 
-fn parse_canonical_array_shift_limit(raw: &str) -> Result<ArrayShiftLimit, ()> {
+pub(crate) fn parse_canonical_array_shift_limit(raw: &str) -> Result<ArrayShiftLimit, ()> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
         return Err(());
@@ -792,7 +937,7 @@ fn cmd_replay(args: &[String]) -> u8 {
             "--max-line-bytes" => {
                 opts.limits.max_replay_line_bytes = match parse_usize_flag(args, &mut i, arg) {
                     Ok(0) => {
-                        eprintln!("error: --max-line-bytes must be >= 1");
+                        write_stderr_line("error: --max-line-bytes must be >= 1");
                         return EXIT_USAGE;
                     }
                     Ok(v) => v,
@@ -819,11 +964,11 @@ fn cmd_replay(args: &[String]) -> u8 {
             }
             "--max-array-shifts" => {
                 if max_array_shifts.is_some() {
-                    eprintln!("error: duplicate --max-array-shifts flag");
+                    write_stderr_line("error: duplicate --max-array-shifts flag");
                     return EXIT_USAGE;
                 }
                 if i + 1 >= args.len() {
-                    eprintln!("error: missing value for --max-array-shifts");
+                    write_stderr_line("error: missing value for --max-array-shifts");
                     return EXIT_USAGE;
                 }
                 i += 1;
@@ -832,25 +977,24 @@ fn cmd_replay(args: &[String]) -> u8 {
                         max_array_shifts = Some(limit);
                     }
                     Err(()) => {
-                        eprintln!(
-                            "error: invalid value for --max-array-shifts \
-                             (expected canonical integer in 0..=9007199254740991)"
+                        write_stderr_line(
+                            "error: invalid value for --max-array-shifts (expected canonical integer in 0..=9007199254740991)",
                         );
                         return EXIT_USAGE;
                     }
                 }
             }
             _ if arg.starts_with("--max-array-shifts=") => {
-                eprintln!("error: --max-array-shifts requires a separate value argument");
+                write_stderr_line("error: --max-array-shifts requires a separate value argument");
                 return EXIT_USAGE;
             }
             _ if arg.starts_with("--") || (arg.starts_with('-') && arg != "-") => {
-                eprintln!("error: unknown replay flag");
+                write_stderr_line("error: unknown replay flag");
                 return EXIT_USAGE;
             }
             _ => {
                 if input_path.is_some() {
-                    eprintln!("error: multiple input files specified");
+                    write_stderr_line("error: multiple input files specified");
                     return EXIT_USAGE;
                 }
                 input_path = Some(arg.to_owned());
@@ -862,7 +1006,7 @@ fn cmd_replay(args: &[String]) -> u8 {
     let reader = match open_input(input_path.as_deref()) {
         Ok(r) => r,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
             return EXIT_USAGE;
         }
     };
@@ -914,12 +1058,12 @@ fn cmd_close(args: &[String]) -> u8 {
                 };
             }
             _ if arg.starts_with("--") => {
-                eprintln!("error: unknown flag {arg:?}");
+                write_stderr_line(&format!("error: unknown flag {arg:?}"));
                 return EXIT_USAGE;
             }
             _ => {
                 if input_path.is_some() {
-                    eprintln!("error: multiple input files specified");
+                    write_stderr_line("error: multiple input files specified");
                     return EXIT_USAGE;
                 }
                 input_path = Some(arg.to_owned());
@@ -931,7 +1075,7 @@ fn cmd_close(args: &[String]) -> u8 {
     let reader = match open_input(input_path.as_deref()) {
         Ok(r) => r,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            write_stderr_line(&format!("error: {msg}"));
             return EXIT_USAGE;
         }
     };

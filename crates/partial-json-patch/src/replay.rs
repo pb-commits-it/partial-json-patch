@@ -63,6 +63,63 @@ pub struct BatchLogReplayer {
     failed: Option<ReplayError>,
 }
 
+/// Streams bounded newline-delimited byte records from any `Read` in fixed 8 KiB
+/// chunks without unbounded line buffering (`O(max_line_bytes)` memory), invoking
+/// `on_line` for each line slice (without trailing `\n`, preserving optional `\r`).
+///
+/// Fails closed with [`ReplayError::MaxLineBytesExceeded`] as soon as any line
+/// (including its terminating `\n`) exceeds `max_line_bytes`.
+pub fn for_each_bounded_line<R: Read, F>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> Result<(), ReplayError>
+where
+    F: FnMut(&[u8]) -> Result<(), ReplayError>,
+{
+    if max_line_bytes == 0 {
+        return Err(ReplayError::MaxLineBytesExceeded);
+    }
+    let mut read_buf = [0u8; 8192];
+    let mut line_buf: Vec<u8> = Vec::new();
+
+    loop {
+        let n = match reader.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ReplayError::InvalidBatchJson(e.to_string())),
+        };
+        let mut slice = &read_buf[..n];
+        while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            let prefix = &slice[..nl_pos];
+            // Total bytes on this line including `\n`:
+            if line_buf.len() + prefix.len() + 1 > max_line_bytes {
+                return Err(ReplayError::MaxLineBytesExceeded);
+            }
+            if line_buf.is_empty() {
+                on_line(prefix)?;
+            } else {
+                line_buf.extend_from_slice(prefix);
+                on_line(&line_buf)?;
+                line_buf.clear();
+            }
+            slice = &slice[nl_pos + 1..];
+        }
+        if !slice.is_empty() {
+            if line_buf.len() + slice.len() > max_line_bytes {
+                return Err(ReplayError::MaxLineBytesExceeded);
+            }
+            line_buf.extend_from_slice(slice);
+        }
+    }
+
+    if !line_buf.is_empty() {
+        on_line(&line_buf)?;
+    }
+    Ok(())
+}
+
 impl BatchLogReplayer {
     pub fn new(opts: ReplayOptions) -> Self {
         Self::with_shift_limit(opts, ArrayShiftLimit::default())
@@ -433,50 +490,14 @@ impl BatchLogReplayer {
     /// Streams bounded NDJSON lines from any `Read` without unbounded line buffering,
     /// enforcing an explicit validated per-session [`ArrayShiftLimit`] across all documents.
     pub fn replay_reader_with_shift_limit<R: Read>(
-        mut reader: R,
+        reader: R,
         opts: ReplayOptions,
         limit: ArrayShiftLimit,
     ) -> Result<Vec<JsonValue>, ReplayError> {
         let mut replayer = Self::with_shift_limit(opts, limit);
-        let max_line = opts.limits.max_replay_line_bytes;
-        let mut read_buf = [0u8; 8192];
-        let mut line_buf: Vec<u8> = Vec::new();
-
-        loop {
-            let n = reader
-                .read(&mut read_buf)
-                .map_err(|e| ReplayError::InvalidBatchJson(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            let mut slice = &read_buf[..n];
-            while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
-                let prefix = &slice[..nl_pos];
-                // Total bytes on this line including `\n`:
-                if line_buf.len() + prefix.len() + 1 > max_line {
-                    return Err(ReplayError::MaxLineBytesExceeded);
-                }
-                if line_buf.is_empty() {
-                    replayer.push_ndjson_line(prefix)?;
-                } else {
-                    line_buf.extend_from_slice(prefix);
-                    replayer.push_ndjson_line(&line_buf)?;
-                    line_buf.clear();
-                }
-                slice = &slice[nl_pos + 1..];
-            }
-            if !slice.is_empty() {
-                if line_buf.len() + slice.len() > max_line {
-                    return Err(ReplayError::MaxLineBytesExceeded);
-                }
-                line_buf.extend_from_slice(slice);
-            }
-        }
-
-        if !line_buf.is_empty() {
-            replayer.push_ndjson_line(&line_buf)?;
-        }
-
+        for_each_bounded_line(reader, opts.limits.max_replay_line_bytes, |line| {
+            replayer.push_ndjson_line(line)
+        })?;
         replayer.finish()
     }
 }
